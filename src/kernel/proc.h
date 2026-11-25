@@ -1,0 +1,59 @@
+#pragma once
+
+#include "define.h"
+#include "spinlock.h"
+
+#define NPROC 64
+
+typedef enum
+{
+    UNUSED = 0,
+    USED,
+    SLEEPING,
+    RUNNABLE,
+    RUNNING,
+    ZOMBIE
+} ProcState;
+
+typedef struct context
+{
+    u64 x19;
+    u64 x20;
+    u64 x21;
+    u64 x22;
+    u64 x23;
+    u64 x24;
+    u64 x25;
+    u64 x26;
+    u64 x27;
+    u64 x28;
+    u64 x29; // Frame pointer (FP)
+    u64 x30; // Link register (LR / return PC)
+    u64 sp;
+} Context;
+
+typedef struct proc
+{
+    Spinlock lock;
+    ProcState state;
+    void *chan; // Sleep channel
+    int killed;
+    int xstate;
+    int pid;
+
+    u64 kstack;      // Base virtual/physical address of 4 KB kernel stack
+    Context context; // swtch() here to run process
+    char name[16];
+} Proc;
+
+extern Proc procs[NPROC];
+
+void proc_init(void);
+Proc *myproc(void);
+Proc *kthread_create(const char *name, void (*fn)(void));
+void scheduler(void) NO_RETURN;
+void sched(void);
+void yield(void);
+void sleep(void *chan, Spinlock *lk);
+void wakeup(void *chan);
+void kthread_exit(int status) NO_RETURN;

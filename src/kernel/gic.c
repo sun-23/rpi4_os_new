@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include "gic.h"
 #include "aarch64.h"
+#include "proc.h"
 
 static uint64_t timer_interval = 0;
 
@@ -66,14 +67,18 @@ void handle_irq_c(void)
     u32 iar = device_get_u32(GICC_IAR);
     u32 irq = iar & 0x3FF;
 
+    if (irq < 1020)
+    {
+        device_put_u32(GICC_EOIR, iar);
+    }
+
     if (irq == IRQ_TIMER_PPI)
     {
         asm volatile("msr cntp_tval_el0, %0" ::"r"(timer_interval));
         // Future Lab 2 hook: tick() / yield()
-    }
-
-    if (irq < 1020)
-    {
-        device_put_u32(GICC_EOIR, iar);
+        if (myproc() != NULL)
+        {
+            yield();
+        }
     }
 }

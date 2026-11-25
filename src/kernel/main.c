@@ -1,9 +1,35 @@
 #include "aarch64.h"
 #include "define.h"
-#include "gic.h"
-#include "printf.h"
 #include "fb.h"
+#include "gic.h"
+#include "kalloc.h"
+#include "printf.h"
+#include "proc.h"
 #include "uart.h"
+
+static void worker_a(void)
+{
+    u64 count = 0;
+    while (1)
+    {
+        if ((count++ % 20000000ULL) == 0)
+        {
+            kprintf("[thread A | pid %d] tick work %llu\n", myproc()->pid, count);
+        }
+    }
+}
+
+static void worker_b(void)
+{
+    u64 count = 0;
+    while (1)
+    {
+        if ((count++ % 20000000ULL) == 0)
+        {
+            kprintf("[thread B | pid %d] tick work %llu\n", myproc()->pid, count);
+        }
+    }
+}
 
 void handle_sync_c(u64 esr, u64 far, u64 elr)
 {
@@ -25,6 +51,9 @@ void kmain(void)
         fb_draw_test_pattern();
     }
 
+    kinit();
+    proc_init();
+
     gic_init_distributor();
     gic_init_cpu();
     timer_init(100);
@@ -32,8 +61,9 @@ void kmain(void)
     arch_enable_irq();
     kprintf("xv6-rpi4: GIC-400 & 100Hz timer online\n");
 
-    while (1)
-    {
-        arch_wfi();
-    }
+    kthread_create("worker_a", worker_a);
+    kthread_create("worker_b", worker_b);
+
+    kprintf("xv6-rpi4: entering scheduler...\n");
+    scheduler();
 }
