@@ -1,6 +1,8 @@
 #pragma once
 
-#define PERIPH_BASE 0xFE000000UL
+#include "vm.h"
+
+#define PERIPH_BASE P2V(0xFE000000ULL)
 
 // GPIO registers
 #define GPFSEL1 (PERIPH_BASE + 0x200004)

@@ -2,6 +2,7 @@
 #include "fb.h"
 #include "mbox.h"
 #include "printf.h"
+#include "vm.h"
 
 static Framebuffer fb_state;
 static u32 __attribute__((aligned(16))) mbox_buf[36];
@@ -62,7 +63,7 @@ bool fb_init(u32 width, u32 height, u32 depth)
     fb_state.width = mbox_buf[5];
     fb_state.height = mbox_buf[6];
     fb_state.depth = mbox_buf[15];
-    fb_state.addr = (u8 *)(u64)(bus_addr & 0x3FFFFFFFU);
+    fb_state.addr = (u8 *)P2V((u64)(bus_addr & 0x3FFFFFFFU));
     fb_state.size = mbox_buf[24];
     fb_state.pitch = mbox_buf[28];
 

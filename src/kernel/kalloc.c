@@ -72,17 +72,17 @@ void *kalloc_contiguous(usize npages)
 
 void *kalloc_dma(usize npages)
 {
-    void *pa = kalloc_contiguous(npages);
-    if (!pa)
+    void *va = kalloc_contiguous(npages);
+    if (!va)
         return NULL;
-    kvm_remap_nocache((u64)pa, npages * PGSIZE);
-    return pa;
+    kvm_remap_nocache(V2P((u64)va), npages * PGSIZE);
+    return va;
 }
 
 void kfree(void *pa)
 {
     u64 addr = (u64)pa;
-    if ((addr % PGSIZE) != 0 || addr < PGROUNDUP((u64)__stack_top) || addr >= PHYSTOP)
+    if ((addr % PGSIZE) != 0 || addr < PGROUNDUP((u64)__stack_top) || addr >= P2V(PHYSTOP))
         PANIC();
 
     // Poison freed page to catch use-after-free bugs early
@@ -106,14 +106,15 @@ void kinit(void)
     kmem.free_pages = 0;
 
     u64 start = PGROUNDUP((u64)__stack_top);
-    for (u64 p = start; p + PGSIZE <= PHYSTOP; p += PGSIZE)
+    u64 end = P2V(PHYSTOP);
+    for (u64 p = start; p + PGSIZE <= end; p += PGSIZE)
     {
         kfree((void *)p);
     }
 
     kprintf("kalloc: initialized %llu pages (%llu MB) from 0x%llx to 0x%llx\n",
             kmem.free_pages, (kmem.free_pages * PGSIZE) / (1024 * 1024),
-            start, PHYSTOP);
+            V2P(start), PHYSTOP);
 }
 
 void *kalloc(void)

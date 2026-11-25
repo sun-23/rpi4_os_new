@@ -3,6 +3,14 @@
 #include "kalloc.h"
 #include "printf.h"
 #include "proc.h"
+#include "trap.h"
+#include "vm.h"
+#include "spinlock.h"
+#include "string.h"
+
+extern void trapret(void);
+extern pagetable_t kernel_pt_low; // Expose from vm.c (remove `static` on kernel_pt_low in vm.c)
+static Spinlock wait_lock;
 
 Proc procs[NPROC];
 static Spinlock pid_lock;
@@ -47,11 +55,14 @@ static void forkret(void)
 void proc_init(void)
 {
     initlock(&pid_lock, "nextpid");
+    initlock(&wait_lock, "wait_lock");
     for (int i = 0; i < NPROC; i++)
     {
         initlock(&procs[i].lock, "proc");
         procs[i].state = UNUSED;
         procs[i].kstack = 0;
+        procs[i].pagetable = NULL;
+        procs[i].tf = NULL;
     }
 }
 
@@ -67,6 +78,9 @@ static Proc *allocproc(void)
             p->state = USED;
             p->killed = 0;
             p->chan = NULL;
+            p->parent = NULL;
+            p->sz = 0;
+            p->pagetable = NULL;
 
             void *ks = kalloc();
             if (!ks)
@@ -77,12 +91,19 @@ static Proc *allocproc(void)
             }
             p->kstack = (u64)ks;
 
+            // Place Trapframe at the top of the 4 KB kernel stack so `trapret`
+            // pops it directly into registers and executes `eret` to EL0
+            p->tf = (Trapframe *)(p->kstack + PGSIZE - sizeof(Trapframe));
+            u64 *tf_raw = (u64 *)p->tf;
+            for (usize j = 0; j < sizeof(Trapframe) / 8; j++)
+                tf_raw[j] = 0;
+
             u64 *ctx = (u64 *)&p->context;
             for (usize j = 0; j < sizeof(Context) / 8; j++)
                 ctx[j] = 0;
 
             p->context.x30 = (u64)forkret;
-            p->context.sp = p->kstack + PGSIZE;
+            p->context.sp = (u64)p->tf;
             return p; // Returns with p->lock held
         }
         release(&p->lock);
@@ -129,7 +150,6 @@ void scheduler(void)
 
     while (1)
     {
-        // Ensure interrupts are enabled on this core while idle-scanning
         arch_enable_irq();
 
         bool found = false;
@@ -141,9 +161,21 @@ void scheduler(void)
             {
                 p->state = RUNNING;
                 c->proc = p;
+
+                // Switch TTBR0_EL1 to user page table if this is an EL0 process
+                if (p->pagetable)
+                {
+                    arch_set_ttbr0(V2P((u64)p->pagetable));
+                }
+                else
+                {
+                    arch_set_ttbr0(V2P((u64)kernel_pt_low));
+                }
+
                 swtch(c->scheduler, &p->context);
 
-                // Returned from thread via sched()
+                // Back in scheduler: restore empty kernel TTBR0
+                arch_set_ttbr0(V2P((u64)kernel_pt_low));
                 c->proc = NULL;
                 found = true;
             }
@@ -218,12 +250,165 @@ void wakeup(void *chan)
     }
 }
 
+static void child_forkret(void)
+{
+    forkret();
+    trapret();
+}
+
+static int uvm_copy_tree(pagetable_t src, pagetable_t dst, int level, u64 va_prefix)
+{
+    for (u64 i = 0; i < 512; i++)
+    {
+        u64 pte = src[i];
+        if (!(pte & PTE_VALID))
+            continue;
+
+        u64 pa = pte & PTE_ADDR_MASK;
+        u64 va = va_prefix | (i << (12 + (3 - level) * 9));
+
+        if (level < 3 && (pte & PTE_TABLE))
+        {
+            if (uvm_copy_tree((pagetable_t)P2V(pa), dst, level + 1, va) < 0)
+                return -1;
+        }
+        else if (level == 3)
+        {
+            void *mem = kalloc();
+            if (!mem)
+                return -1;
+            u64 *s = (u64 *)P2V(pa);
+            u64 *d = (u64 *)mem;
+            for (usize w = 0; w < PGSIZE / 8; w++)
+                d[w] = s[w];
+
+            u64 perm = pte & ~PTE_ADDR_MASK;
+            if (mappages(dst, va, PGSIZE, V2P((u64)mem), perm) < 0)
+            {
+                kfree(mem);
+                return -1;
+            }
+            arch_sync_icache(mem, PGSIZE);
+        }
+    }
+    return 0;
+}
+
+int kfork(void)
+{
+    Proc *p = myproc();
+    Proc *np = allocproc();
+    if (!np)
+        return -1;
+
+    np->pagetable = uvm_create();
+    if (!np->pagetable || uvm_copy_tree(p->pagetable, np->pagetable, 0, 0) < 0)
+    {
+        if (np->pagetable)
+            uvm_free(np->pagetable, 0);
+        kfree((void *)np->kstack);
+        np->state = UNUSED;
+        release(&np->lock);
+        return -1;
+    }
+
+    np->sz = p->sz;
+    *np->tf = *p->tf;
+    np->tf->regs[0] = 0; // Child sees fork() return 0
+    np->context.x30 = (u64)child_forkret;
+    copy_name(np->name, p->name, sizeof(np->name));
+
+    int pid = np->pid;
+    release(&np->lock);
+
+    acquire(&wait_lock);
+    np->parent = p;
+    release(&wait_lock);
+
+    acquire(&np->lock);
+    np->state = RUNNABLE;
+    release(&np->lock);
+
+    return pid;
+}
+
 void kthread_exit(int status)
 {
     Proc *p = myproc();
+
+    acquire(&wait_lock);
+    // Reparent any orphaned children to init (procs[0])
+    for (int i = 0; i < NPROC; i++)
+    {
+        if (procs[i].parent == p)
+        {
+            procs[i].parent = &procs[0];
+            wakeup(&procs[0]);
+        }
+    }
+    wakeup(p->parent);
+
     acquire(&p->lock);
     p->xstate = status;
     p->state = ZOMBIE;
+    release(&wait_lock);
+
     sched();
     PANIC();
+}
+
+int kwait(int *status_uva)
+{
+    Proc *p = myproc();
+    acquire(&wait_lock);
+
+    while (1)
+    {
+        bool havekids = false;
+        for (int i = 0; i < NPROC; i++)
+        {
+            Proc *np = &procs[i];
+            if (np->parent != p)
+                continue;
+
+            acquire(&np->lock);
+            havekids = true;
+            if (np->state == ZOMBIE)
+            {
+                int pid = np->pid;
+                int xstate = np->xstate;
+
+                if (status_uva != NULL)
+                {
+                    u64 pa = walkaddr(p->pagetable, (u64)status_uva);
+                    if (pa)
+                        *(int *)P2V(pa) = xstate;
+                }
+
+                if (np->pagetable)
+                    uvm_free(np->pagetable, np->sz);
+                if (np->kstack)
+                    kfree((void *)np->kstack);
+
+                np->pagetable = NULL;
+                np->kstack = 0;
+                np->parent = NULL;
+                np->pid = 0;
+                np->state = UNUSED;
+
+                release(&np->lock);
+                release(&wait_lock);
+                return pid;
+            }
+            release(&np->lock);
+        }
+
+        if (!havekids || p->killed)
+        {
+            release(&wait_lock);
+            return -1;
+        }
+
+        sleep(p, &wait_lock);
+    }
 }

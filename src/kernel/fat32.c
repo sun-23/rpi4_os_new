@@ -1,0 +1,291 @@
+#include "emmc.h"
+#include "fat32.h"
+#include "kalloc.h"
+#include "printf.h"
+
+typedef struct __attribute__((packed))
+{
+    u8 jmp[3];
+    u8 oem[8];
+    u16 bytes_per_sector;
+    u8 sectors_per_cluster;
+    u16 reserved_sectors;
+    u8 num_fats;
+    u16 root_entries;
+    u16 total_sectors_16;
+    u8 media_type;
+    u16 fat_size_16;
+    u16 sectors_per_track;
+    u16 num_heads;
+    u32 hidden_sectors;
+    u32 total_sectors_32;
+    u32 fat_size_32;
+    u16 ext_flags;
+    u16 fs_version;
+    u32 root_cluster;
+    u16 fs_info;
+    u16 backup_boot_sector;
+    u8 reserved[12];
+    u8 drive_number;
+    u8 reserved1;
+    u8 boot_sig;
+    u32 volume_id;
+    u8 volume_label[11];
+    u8 fs_type[8];
+} Fat32Bpb;
+
+typedef struct __attribute__((packed))
+{
+    u8 name[11];
+    u8 attr;
+    u8 nt_res;
+    u8 crt_time_tenth;
+    u16 crt_time;
+    u16 crt_date;
+    u16 lst_acc_date;
+    u16 fst_clus_hi;
+    u16 wrt_time;
+    u16 wrt_date;
+    u16 fst_clus_lo;
+    u32 file_size;
+} FatDirEntry;
+
+static struct
+{
+    bool mounted;
+    u32 part_lba;
+    u32 fat_lba;
+    u32 data_lba;
+    u32 sectors_per_cluster;
+    u32 root_cluster;
+    u32 bytes_per_cluster;
+} fs;
+
+static u32 cluster_to_lba(u32 cluster)
+{
+    return fs.data_lba + (cluster - 2) * fs.sectors_per_cluster;
+}
+
+static u32 next_cluster(u32 cluster)
+{
+    u8 sec[SECTOR_SIZE];
+    u32 fat_offset = cluster * 4;
+    u32 fat_sec = fs.fat_lba + (fat_offset / SECTOR_SIZE);
+    u32 ent_off = fat_offset % SECTOR_SIZE;
+
+    if (!emmc_read_blocks(fat_sec, 1, sec))
+        return 0x0FFFFFFFU;
+
+    u32 val = *(u32 *)(sec + ent_off) & 0x0FFFFFFFU;
+    return val;
+}
+
+static void to_83_name(const char *src, char out[11])
+{
+    for (int i = 0; i < 11; i++)
+        out[i] = ' ';
+
+    while (*src == '/')
+        src++;
+
+    int i = 0;
+    while (*src && *src != '.' && *src != '/' && i < 8)
+    {
+        char c = *src++;
+        if (c >= 'a' && c <= 'z')
+            c -= 32;
+        out[i++] = c;
+    }
+    while (*src && *src != '.' && *src != '/')
+        src++;
+
+    if (*src == '.')
+    {
+        src++;
+        int j = 8;
+        while (*src && *src != '/' && j < 11)
+        {
+            char c = *src++;
+            if (c >= 'a' && c <= 'z')
+                c -= 32;
+            out[j++] = c;
+        }
+    }
+}
+
+static bool name_match(const u8 entry_name[11], const char target[11])
+{
+    for (int i = 0; i < 11; i++)
+    {
+        if ((char)entry_name[i] != target[i])
+            return false;
+    }
+    return true;
+}
+
+bool fat32_init(void)
+{
+    u8 mbr[SECTOR_SIZE];
+    if (!emmc_read_blocks(0, 1, mbr))
+    {
+        kprintf("fat32: failed to read sector 0\n");
+        return false;
+    }
+
+    // Check MBR signature 0x55AA and Partition 1 LBA start at offset 0x1BE + 8
+    u32 part_start = 0;
+    if (mbr[510] == 0x55 && mbr[511] == 0xAA)
+    {
+        u8 ptype = mbr[0x1BE + 4];
+        if (ptype == 0x0B || ptype == 0x0C)
+        {
+            part_start = *(u32 *)(mbr + 0x1BE + 8);
+        }
+    }
+
+    u8 vbr[SECTOR_SIZE];
+    if (!emmc_read_blocks(part_start, 1, vbr))
+        return false;
+
+    Fat32Bpb *bpb = (Fat32Bpb *)vbr;
+    if (bpb->bytes_per_sector != SECTOR_SIZE || bpb->fat_size_32 == 0)
+    {
+        kprintf("fat32: invalid BPB at LBA %u\n", part_start);
+        return false;
+    }
+
+    fs.part_lba = part_start;
+    fs.fat_lba = part_start + bpb->reserved_sectors;
+    fs.data_lba = fs.fat_lba + (bpb->num_fats * bpb->fat_size_32);
+    fs.sectors_per_cluster = bpb->sectors_per_cluster;
+    fs.root_cluster = bpb->root_cluster;
+    fs.bytes_per_cluster = fs.sectors_per_cluster * SECTOR_SIZE;
+    fs.mounted = true;
+
+    kprintf("fat32: mounted (part_lba=%u, spc=%u, root_clus=%u)\n",
+            fs.part_lba, fs.sectors_per_cluster, fs.root_cluster);
+    return true;
+}
+
+void fat32_list_root(void)
+{
+    if (!fs.mounted)
+        return;
+
+    u8 sec[SECTOR_SIZE];
+    u32 clus = fs.root_cluster;
+    kprintf("fat32: root directory:\n");
+
+    while (clus >= 2 && clus < 0x0FFFFFF8U)
+    {
+        u32 lba = cluster_to_lba(clus);
+        for (u32 s = 0; s < fs.sectors_per_cluster; s++)
+        {
+            if (!emmc_read_blocks(lba + s, 1, sec))
+                return;
+            FatDirEntry *ent = (FatDirEntry *)sec;
+            for (u32 i = 0; i < SECTOR_SIZE / sizeof(FatDirEntry); i++)
+            {
+                if (ent[i].name[0] == 0x00)
+                    return;
+                if (ent[i].name[0] == 0xE5 || (ent[i].attr & 0x0F) == 0x0F)
+                    continue;
+                char fname[12];
+                for (int k = 0; k < 11; k++)
+                    fname[k] = (char)ent[i].name[k];
+                fname[11] = '\0';
+                kprintf("  %s  (%u bytes)\n", fname, ent[i].file_size);
+            }
+        }
+        clus = next_cluster(clus);
+    }
+}
+
+bool fat32_open(const char *path, FatFile *out)
+{
+    if (!fs.mounted || !out)
+        return false;
+
+    char target[11];
+    to_83_name(path, target);
+
+    u8 sec[SECTOR_SIZE];
+    u32 clus = fs.root_cluster;
+
+    while (clus >= 2 && clus < 0x0FFFFFF8U)
+    {
+        u32 lba = cluster_to_lba(clus);
+        for (u32 s = 0; s < fs.sectors_per_cluster; s++)
+        {
+            if (!emmc_read_blocks(lba + s, 1, sec))
+                return false;
+            FatDirEntry *ent = (FatDirEntry *)sec;
+            for (u32 i = 0; i < SECTOR_SIZE / sizeof(FatDirEntry); i++)
+            {
+                if (ent[i].name[0] == 0x00)
+                    return false;
+                if (ent[i].name[0] == 0xE5 || (ent[i].attr & 0x0F) == 0x0F)
+                    continue;
+                if (name_match(ent[i].name, target))
+                {
+                    out->valid = true;
+                    out->first_cluster = ((u32)ent[i].fst_clus_hi << 16) | ent[i].fst_clus_lo;
+                    out->size = ent[i].file_size;
+                    out->attr = ent[i].attr;
+                    return true;
+                }
+            }
+        }
+        clus = next_cluster(clus);
+    }
+    return false;
+}
+
+isize fat32_read(const FatFile *file, void *dst, u32 offset, u32 len)
+{
+    if (!fs.mounted || !file || !file->valid)
+        return -1;
+    if (offset >= file->size)
+        return 0;
+    if (offset + len > file->size)
+        len = file->size - offset;
+
+    u8 *out = (u8 *)dst;
+    u32 clus = file->first_cluster;
+    u32 skip_clusters = offset / fs.bytes_per_cluster;
+    u32 clus_off = offset % fs.bytes_per_cluster;
+
+    for (u32 i = 0; i < skip_clusters; i++)
+    {
+        clus = next_cluster(clus);
+        if (clus < 2 || clus >= 0x0FFFFFF8U)
+            return -1;
+    }
+
+    u8 sec[SECTOR_SIZE];
+    u32 read_total = 0;
+
+    while (read_total < len && clus >= 2 && clus < 0x0FFFFFF8U)
+    {
+        u32 lba = cluster_to_lba(clus);
+        u32 start_sec = clus_off / SECTOR_SIZE;
+        u32 sec_off = clus_off % SECTOR_SIZE;
+
+        for (u32 s = start_sec; s < fs.sectors_per_cluster && read_total < len; s++)
+        {
+            if (!emmc_read_blocks(lba + s, 1, sec))
+                return -1;
+            u32 chunk = SECTOR_SIZE - sec_off;
+            if (chunk > len - read_total)
+                chunk = len - read_total;
+            for (u32 b = 0; b < chunk; b++)
+                out[read_total + b] = sec[sec_off + b];
+            read_total += chunk;
+            sec_off = 0;
+        }
+        clus_off = 0;
+        clus = next_cluster(clus);
+    }
+
+    return (isize)read_total;
+}

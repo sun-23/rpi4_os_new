@@ -1,7 +1,8 @@
 #include "aarch64.h"
 #include "mbox.h"
+#include "vm.h"
 
-#define MBOX_BASE 0xFE00B880ULL
+#define MBOX_BASE P2V(0xFE00B880ULL)
 #define MBOX_READ (MBOX_BASE + 0x00)
 #define MBOX_STATUS (MBOX_BASE + 0x18)
 #define MBOX_WRITE (MBOX_BASE + 0x20)
@@ -26,7 +27,7 @@ static void dcache_clean_inval(void *addr, usize len)
 
 bool mbox_call(u32 *buf, u8 channel)
 {
-    u64 phys = (u64)buf;
+    u64 phys = V2P((u64)buf);
     // Buffer must be 16-byte aligned and fit in lower 32 bits
     if ((phys & 0xFULL) != 0 || phys > 0xFFFFFFFFULL)
         return false;

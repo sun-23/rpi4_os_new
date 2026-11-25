@@ -1,8 +1,9 @@
 #pragma once
 
 #include "define.h"
+#include "vm.h"
 
-#define GIC_BASE 0xFF840000ULL
+#define GIC_BASE P2V(0xFF840000ULL)
 #define GICD_BASE (GIC_BASE + 0x1000)
 #define GICC_BASE (GIC_BASE + 0x2000)
 

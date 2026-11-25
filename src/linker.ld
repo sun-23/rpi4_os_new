@@ -1,27 +1,33 @@
 ENTRY(_start)
 
+KERNBASE = 0xFFFF000000000000;
+
 SECTIONS
 {
-    /* Raspberry Pi 4B 64-bit firmware loads kernel8.img at 0x80000 */
-    . = 0x80000;
+    /* Raspberry Pi 4B 64-bit firmware loads kernel8.img at physical 0x80000,
+     * while the kernel executes in the TTBR1_EL1 higher half. */
+    . = KERNBASE + 0x80000;
 
-    .text.boot : {
+    .text.boot : AT(0x80000) {
         KEEP(*(.text.boot))
     }
 
-    .text : {
+    .text : AT(ADDR(.text) - KERNBASE) {
         *(.text .text.*)
     }
 
-    .rodata : ALIGN(4096) {
+    . = ALIGN(4096);
+    .rodata : AT(ADDR(.rodata) - KERNBASE) {
         *(.rodata .rodata.*)
     }
 
-    .data : ALIGN(4096) {
+    . = ALIGN(4096);
+    .data : AT(ADDR(.data) - KERNBASE) {
         *(.data .data.*)
     }
 
-    .bss (NOLOAD) : ALIGN(16) {
+    . = ALIGN(16);
+    .bss (NOLOAD) : AT(ADDR(.bss) - KERNBASE) {
         __bss_start = .;
         *(.bss .bss.*)
         *(COMMON)

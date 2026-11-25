@@ -5,12 +5,12 @@
 #include "proc.h"
 #include "vm.h"
 
-// BCM2711 firmware spin-table physical addresses for Cores 1, 2, 3
+// BCM2711 firmware spin-table addresses for Cores 1, 2, 3 (via TTBR1_EL1)
 static volatile u64 *const spin_table[NCPU] = {
-    (volatile u64 *)0x00,
-    (volatile u64 *)0xE0,
-    (volatile u64 *)0xE8,
-    (volatile u64 *)0xF0,
+    (volatile u64 *)P2V(0x00ULL),
+    (volatile u64 *)P2V(0xE0ULL),
+    (volatile u64 *)P2V(0xE8ULL),
+    (volatile u64 *)P2V(0xF0ULL),
 };
 
 static volatile u32 cpu_online[NCPU] = {1, 0, 0, 0};
@@ -19,7 +19,7 @@ extern void _start(void);
 
 void smp_init(void)
 {
-    u64 entry_phys = (u64)_start;
+    u64 entry_phys = V2P((u64)_start);
 
     for (usize id = 1; id < NCPU; id++)
     {

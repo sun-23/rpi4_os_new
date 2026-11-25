@@ -7,7 +7,7 @@
 // kernel_pt_high -> TTBR1_EL1 (0xFFFF000000000000+ high-half direct map + PCIe)
 // kernel_pt_low  -> TTBR0_EL1 (1:1 identity map used during boot & kernel threads)
 static pagetable_t kernel_pt_high = NULL;
-static pagetable_t kernel_pt_low = NULL;
+pagetable_t kernel_pt_low = NULL;
 
 // Extract 9-bit table index for level 0, 1, 2, or 3
 static inline usize px_index(int level, u64 va)
@@ -23,7 +23,7 @@ u64 *walk(pagetable_t pt, u64 va, bool alloc)
         u64 *pte = &pt[px_index(level, va)];
         if (*pte & PTE_VALID)
         {
-            pt = (pagetable_t)(*pte & PTE_ADDR_MASK);
+            pt = (pagetable_t)P2V(*pte & PTE_ADDR_MASK);
         }
         else
         {
@@ -32,7 +32,7 @@ u64 *walk(pagetable_t pt, u64 va, bool alloc)
             pt = (pagetable_t)kalloc();
             if (!pt)
                 return NULL;
-            *pte = ((u64)pt & PTE_ADDR_MASK) | PTE_TABLE | PTE_VALID;
+            *pte = (V2P((u64)pt) & PTE_ADDR_MASK) | PTE_TABLE | PTE_VALID;
         }
     }
     return &pt[px_index(3, va)];
@@ -81,13 +81,12 @@ void kvm_remap_nocache(u64 pa, u64 size)
     u64 ctr;
     asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
     u64 dline = 4ULL << ((ctr >> 16) & 0xF);
-    for (u64 a = start & ~(dline - 1); a < end; a += dline)
+    for (u64 a = P2V(start) & ~(dline - 1); a < P2V(end); a += dline)
     {
         asm volatile("dc civac, %0" : : "r"(a) : "memory");
     }
     arch_dsb_sy();
 
-    mappages(kernel_pt_low, start, len, start, PTE_KERN_DMA);
     mappages(kernel_pt_high, P2V(start), len, start, PTE_KERN_DMA);
     arch_tlbi_vmalle1is();
 }
@@ -99,24 +98,21 @@ void kvm_init(void)
     if (!kernel_pt_high || !kernel_pt_low)
         PANIC();
 
-    // 1. Map 0x00000000 .. 0x3B000000 as Normal Inner-Shareable Cacheable RAM
-    mappages(kernel_pt_low, 0x0, PHYSTOP, 0x0, PTE_KERN_RAM);
+    // 1. Map 0x00000000 .. 0x3B000000 as Normal Inner-Shareable Cacheable RAM in TTBR1
     mappages(kernel_pt_high, P2V(0x0), PHYSTOP, 0x0, PTE_KERN_RAM);
 
     // 2. Map 0x3B000000 .. 0x40000000 (VideoCore GPU split & Framebuffer) as Non-Cacheable
     // so framebuffer writes hit HDMI scanout immediately without manual cache flushes
-    mappages(kernel_pt_low, PHYSTOP, RAM_END - PHYSTOP, PHYSTOP, PTE_KERN_DMA);
     mappages(kernel_pt_high, P2V(PHYSTOP), RAM_END - PHYSTOP, PHYSTOP, PTE_KERN_DMA);
 
     // 3. Map BCM2711 Peripherals + GIC-400 + PCIe Root Complex (0xFC000000 .. 0xFFFFFFFF)
-    mappages(kernel_pt_low, PERIPH_START, PERIPH_END - PERIPH_START, PERIPH_START, PTE_KERN_DEV);
     mappages(kernel_pt_high, P2V(PERIPH_START), PERIPH_END - PERIPH_START, PERIPH_START, PTE_KERN_DEV);
 
     // 4. Map VL805 xHCI PCIe Outbound Window 0 (0x600000000 .. 0x600100000) in high map
     mappages(kernel_pt_high, P2V(PCIE_MMIO_BASE), PCIE_MMIO_SIZE, PCIE_MMIO_BASE, PTE_KERN_DEV);
 
     kprintf("vm: kernel page tables built (TTBR0=%p, TTBR1=%p)\n",
-            kernel_pt_low, kernel_pt_high);
+            (void *)V2P((u64)kernel_pt_low), (void *)V2P((u64)kernel_pt_high));
 }
 
 static void enable_mmu_hardware(void)
@@ -138,9 +134,9 @@ static void enable_mmu_hardware(void)
     asm volatile("msr tcr_el1, %0" : : "r"(tcr));
     arch_fence();
 
-    // Load TTBR0_EL1 and TTBR1_EL1
-    asm volatile("msr ttbr0_el1, %0" : : "r"((u64)kernel_pt_low));
-    asm volatile("msr ttbr1_el1, %0" : : "r"((u64)kernel_pt_high));
+    // Load physical addresses into TTBR0_EL1 (empty for kernel threads) and TTBR1_EL1
+    asm volatile("msr ttbr0_el1, %0" : : "r"(V2P((u64)kernel_pt_low)));
+    asm volatile("msr ttbr1_el1, %0" : : "r"(V2P((u64)kernel_pt_high)));
     arch_tlbi_vmalle1is();
 
     // Enable MMU (M=1), Data Cache (C=1), Instruction Cache (I=1),
@@ -179,11 +175,11 @@ static void freewalk(pagetable_t pt, int level)
             u64 child = pte & PTE_ADDR_MASK;
             if (level < 3 && (pte & PTE_TABLE))
             {
-                freewalk((pagetable_t)child, level + 1);
+                freewalk((pagetable_t)P2V(child), level + 1);
             }
             else if (level == 3)
             {
-                kfree((void *)child);
+                kfree((void *)P2V(child));
             }
             pt[i] = 0;
         }

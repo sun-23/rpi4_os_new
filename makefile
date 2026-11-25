@@ -29,7 +29,7 @@ LDFLAGS := -nostdlib -T $(LDSCRIPT)
 USR_CFLAGS  := -Wall -Wextra -O2 -ffreestanding -nostdlib -nostartfiles \
                -mcpu=cortex-a72 -fno-pic -fno-pie -fno-stack-protector \
                -I$(USR_DIR) -g
-USR_LDFLAGS := -nostdlib
+USR_LDFLAGS := -nostdlib -T $(USR_DIR)/user.ld
 
 # Auto-discover all kernel .S and .c files inside src/kernel/
 KERN_ASM := $(wildcard $(KERN_DIR)/*.S)
@@ -40,10 +40,12 @@ KERN_OBJS := $(patsubst $(KERN_DIR)/%.S,$(BUILD_DIR)/kernel/%.o,$(KERN_ASM)) \
 # User-space ELF binaries (one binary per .c file in src/usr/, excluding shared libs)
 USR_SRCS := $(wildcard $(USR_DIR)/*.c)
 USR_BINS := $(patsubst $(USR_DIR)/%.c,$(BUILD_DIR)/usr/%,$(USR_SRCS))
+USR_ELFS := $(patsubst $(USR_DIR)/%.c,$(BUILD_DIR)/usr/%.elf,$(USR_SRCS))
 
 TARGET_ELF := $(BUILD_DIR)/kernel8.elf
 TARGET_IMG := $(BUILD_DIR)/kernel8.img
 TARGET_ASM := $(BUILD_DIR)/kernel8.asm
+SD_IMG     := $(BUILD_DIR)/sd.img
 
 .PHONY: all kernel user clean run run-gdb disasm
 
@@ -71,19 +73,28 @@ $(TARGET_ELF): $(KERN_OBJS) $(LDSCRIPT)
 $(TARGET_IMG): $(TARGET_ELF)
 	$(OBJCOPY) -O binary $< $@
 
-# Compile standalone user programs in src/usr/ (for Labs 3-5)
-$(BUILD_DIR)/usr/%: $(USR_DIR)/%.c
+# # Compile standalone user programs in src/usr/ (for Labs 3-5)
+# $(BUILD_DIR)/usr/%: $(USR_DIR)/%.c
+# 	@mkdir -p $(dir $@)
+# 	$(CC) $(USR_CFLAGS) $(USR_LDFLAGS) $< -o $@
+
+$(BUILD_DIR)/usr/%.elf: $(USR_DIR)/%.c $(USR_DIR)/user.ld
 	@mkdir -p $(dir $@)
 	$(CC) $(USR_CFLAGS) $(USR_LDFLAGS) $< -o $@
+
+# Create a 64 MB FAT32 SD card image containing INIT.ELF
+$(SD_IMG): $(USR_ELFS) tools/mkfs_fat32.py
+	python3 tools/mkfs_fat32.py $@ $(USR_ELFS)
 
 disasm: $(TARGET_ELF)
 	$(OBJDUMP) -d -S $< > $(TARGET_ASM)
 
 # Emulate Raspberry Pi 4B in QEMU (requires QEMU 9.0+ for raspi4b machine)
-run: $(TARGET_IMG)
+run: $(TARGET_IMG) $(SD_IMG)
 	$(QEMU) -M raspi4b -cpu cortex-a72 -m 2G -smp 4 \
 		-kernel $(TARGET_IMG) \
 		-dtb bcm2711-rpi-4-b.dtb \
+  		-drive file=$(SD_IMG),if=sd,format=raw \
 		-display cocoa \
 		-serial stdio
 
@@ -91,6 +102,7 @@ run: $(TARGET_IMG)
 run-gdb: $(TARGET_ELF) $(TARGET_IMG)
 	$(QEMU) -M raspi4b -cpu cortex-a72 -m 2G -smp 4 \
 		-kernel $(TARGET_IMG) \
+		-drive file=$(SD_IMG),if=sd,format=raw \
 		-dtb bcm2711-rpi-4-b.dtb \
 		-display cocoa \
 		-serial stdio -S -s

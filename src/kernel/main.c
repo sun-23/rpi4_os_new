@@ -8,6 +8,42 @@
 #include "uart.h"
 #include "vm.h"
 
+#include "elf.h"
+#include "emmc.h"
+#include "fat32.h"
+#include "trap.h"
+#include "syscall.h"
+
+extern void trapret(void);
+
+static void init_boot_thread(void)
+{
+    if (!emmc_init())
+        PANIC();
+    if (!fat32_init())
+        PANIC();
+
+    fat32_list_root();
+
+    kprintf("init: loading /INIT.ELF...\n");
+    const char *argv[] = {"/INIT.ELF", NULL};
+    int rc = kexec("/INIT.ELF", argv);
+    kprintf("init: kexec rc=%d, entry=0x%llx, sp_el0=0x%llx, ttbr0=0x%llx\n",
+            rc, myproc()->tf->elr_el1, myproc()->tf->sp_el0, arch_get_ttbr0());
+    if (rc < 0)
+        PANIC();
+
+    // Jump into EL0 via trapret (restores p->tf at top of kstack)
+    Proc *p = myproc();
+    asm volatile(
+        "mov sp, %0\n"
+        "b   trapret\n"
+        :
+        : "r"(p->tf)
+        : "memory");
+    __builtin_unreachable();
+}
+
 static void worker_a(void)
 {
     u64 count = 0;
@@ -45,29 +81,20 @@ static void smp_worker(void)
     }
 }
 
-void handle_sync_c(u64 esr, u64 far, u64 elr)
-{
-    kprintf("\n[SYNC EXCEPTION] cpu=%d\n", (int)cpuid());
-    kprintf("  ESR_EL1 = 0x%llx (EC=0x%x, ISS=0x%x)\n", esr, (u32)((esr >> 26) & 0x3F), (u32)(esr & 0x1FFFFFF));
-    kprintf("  FAR_EL1 = 0x%llx\n", far);
-    kprintf("  ELR_EL1 = 0x%llx\n", elr);
-    PANIC();
-}
-
 void kmain(void)
 {
     uart_init();
     kprintf("xv6-rpi4: booted at EL1 (cpu %d, clock %llu Hz)\n",
             (int)cpuid(), get_clock_frequency());
 
+    kinit();
+    kvm_init();
+    kvm_init_hart(); // Enable MMU + L1/L2 caches on Core 0
+
     if (fb_init(1024, 768, 32))
     {
         fb_draw_test_pattern();
     }
-
-    kinit();
-    kvm_init();
-    kvm_init_hart(); // Enable MMU + L1/L2 caches on Core 0
 
     proc_init();
     gic_init_distributor();
@@ -78,12 +105,16 @@ void kmain(void)
     // Wake up Cortex-A72 Cores 1, 2, and 3
     smp_init();
 
+    /* Make sure kthread_create("init", init_boot_thread) is the first process
+     created in kmain() so it gets procs[0] and pid == 1 */
+    kthread_create("init", init_boot_thread);
+
     // kthread_create("worker_a", worker_a);
     // kthread_create("worker_b", worker_b);
-    kthread_create("worker_0", smp_worker);
-    kthread_create("worker_1", smp_worker);
-    kthread_create("worker_2", smp_worker);
-    kthread_create("worker_3", smp_worker);
+    // kthread_create("worker_0", smp_worker);
+    // kthread_create("worker_1", smp_worker);
+    // kthread_create("worker_2", smp_worker);
+    // kthread_create("worker_3", smp_worker);
 
     kprintf("xv6-rpi4: all 4 cores entering scheduler!\n");
     scheduler();

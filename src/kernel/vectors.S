@@ -1,5 +1,5 @@
 .macro SAVE_REGS
-    sub     sp, sp, #(34 * 8)
+    sub     sp, sp, #(36 * 8)
     stp     x0,  x1,  [sp, #(16 * 0)]
     stp     x2,  x3,  [sp, #(16 * 1)]
     stp     x4,  x5,  [sp, #(16 * 2)]
@@ -15,17 +15,19 @@
     stp     x24, x25, [sp, #(16 * 12)]
     stp     x26, x27, [sp, #(16 * 13)]
     stp     x28, x29, [sp, #(16 * 14)]
-    mrs     x21, elr_el1
-    mrs     x22, spsr_el1
+    mrs     x21, sp_el0
+    mrs     x22, elr_el1
+    mrs     x23, spsr_el1
     stp     x30, x21, [sp, #(16 * 15)]
-    str     x22,      [sp, #(16 * 16)]
+    stp     x22, x23, [sp, #(16 * 16)]
 .endm
 
 .macro RESTORE_REGS
-    ldr     x22,      [sp, #(16 * 16)]
+    ldp     x22, x23, [sp, #(16 * 16)]
     ldp     x30, x21, [sp, #(16 * 15)]
-    msr     elr_el1,  x21
-    msr     spsr_el1, x22
+    msr     sp_el0,   x21
+    msr     elr_el1,  x22
+    msr     spsr_el1, x23
     ldp     x28, x29, [sp, #(16 * 14)]
     ldp     x26, x27, [sp, #(16 * 13)]
     ldp     x24, x25, [sp, #(16 * 12)]
@@ -41,9 +43,14 @@
     ldp     x4,  x5,  [sp, #(16 * 2)]
     ldp     x2,  x3,  [sp, #(16 * 1)]
     ldp     x0,  x1,  [sp, #(16 * 0)]
-    add     sp, sp, #(34 * 8)
+    add     sp, sp, #(36 * 8)
     eret
 .endm
+
+// Entry point for processes returning to EL0 after fork()/exec()
+.global trapret
+trapret:
+    RESTORE_REGS
 
 .macro VENTRY label
     .align 7
@@ -79,9 +86,7 @@ vectors:
 
 sync_el1h:
     SAVE_REGS
-    mrs     x0, esr_el1
-    mrs     x1, far_el1
-    mrs     x2, elr_el1
+    mov     x0, sp
     bl      handle_sync_c
     RESTORE_REGS
 
@@ -92,9 +97,7 @@ irq_el1h:
 
 sync_el0_64:
     SAVE_REGS
-    mrs     x0, esr_el1
-    mrs     x1, far_el1
-    mrs     x2, elr_el1
+    mov     x0, sp
     bl      handle_sync_c
     RESTORE_REGS
 

@@ -2,6 +2,8 @@
 
 #include "define.h"
 #include "spinlock.h"
+#include "trap.h"
+#include "vm.h"
 
 #define NPROC 64
 
@@ -41,8 +43,12 @@ typedef struct proc
     int xstate;
     int pid;
 
-    u64 kstack;      // Base virtual/physical address of 4 KB kernel stack
-    Context context; // swtch() here to run process
+    struct proc *parent;   // Parent process (for fork/wait)
+    u64 kstack;            // Base address of 4 KB kernel stack
+    u64 sz;                // Size of user memory (bytes)
+    pagetable_t pagetable; // User page table (loaded into TTBR0_EL1)
+    Trapframe *tf;         // Trapframe at top of kstack (kstack + PGSIZE - sizeof(Trapframe))
+    Context context;       // swtch() here to run process
     char name[16];
 } Proc;
 
@@ -57,3 +63,7 @@ void yield(void);
 void sleep(void *chan, Spinlock *lk);
 void wakeup(void *chan);
 void kthread_exit(int status) NO_RETURN;
+
+// Lab 4 user-process lifecycle
+int kfork(void);
+int kwait(int *status_uva);
