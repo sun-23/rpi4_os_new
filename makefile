@@ -1,0 +1,99 @@
+# Toolchain prefix: Homebrew (macOS) installs aarch64-elf-*, Linux distros ship aarch64-linux-gnu-*.
+CROSS   ?= "$(shell command -v aarch64-elf-gcc >/dev/null 2>&1 && echo aarch64-elf- || echo aarch64-linux-gnu-)"
+
+####### qemu 11.2.0-rc0 (or later) is required for the raspi4b machine model xhci support
+QEMU := $(CURDIR)/tools/qemu/bin/qemu-system-aarch64
+
+CC      := $(CROSS)gcc
+AS      := $(CROSS)as
+LD      := $(CROSS)ld
+OBJCOPY := $(CROSS)objcopy
+OBJDUMP := $(CROSS)objdump
+
+# Directory layout
+SRC_DIR    := src
+KERN_DIR   := $(SRC_DIR)/kernel
+USR_DIR    := $(SRC_DIR)/usr
+BUILD_DIR  := build
+LDSCRIPT   := $(SRC_DIR)/linker.ld
+
+# Kernel flags (Cortex-A72 freestanding EL1)
+CFLAGS := -Wall -Wextra -O2 -ffreestanding -nostdlib -nostartfiles \
+          -mcpu=cortex-a72 -mgeneral-regs-only -mstrict-align \
+          -fno-pic -fno-pie -fno-stack-protector -I$(KERN_DIR) -g
+
+ASFLAGS := -mcpu=cortex-a72 -I$(KERN_DIR) -g
+LDFLAGS := -nostdlib -T $(LDSCRIPT)
+
+# User-space flags (EL0 programs, unaligned access allowed once MMU is active)
+USR_CFLAGS  := -Wall -Wextra -O2 -ffreestanding -nostdlib -nostartfiles \
+               -mcpu=cortex-a72 -fno-pic -fno-pie -fno-stack-protector \
+               -I$(USR_DIR) -g
+USR_LDFLAGS := -nostdlib
+
+# Auto-discover all kernel .S and .c files inside src/kernel/
+KERN_ASM := $(wildcard $(KERN_DIR)/*.S)
+KERN_C   := $(wildcard $(KERN_DIR)/*.c)
+KERN_OBJS := $(patsubst $(KERN_DIR)/%.S,$(BUILD_DIR)/kernel/%.o,$(KERN_ASM)) \
+             $(patsubst $(KERN_DIR)/%.c,$(BUILD_DIR)/kernel/%.o,$(KERN_C))
+
+# User-space ELF binaries (one binary per .c file in src/usr/, excluding shared libs)
+USR_SRCS := $(wildcard $(USR_DIR)/*.c)
+USR_BINS := $(patsubst $(USR_DIR)/%.c,$(BUILD_DIR)/usr/%,$(USR_SRCS))
+
+TARGET_ELF := $(BUILD_DIR)/kernel8.elf
+TARGET_IMG := $(BUILD_DIR)/kernel8.img
+TARGET_ASM := $(BUILD_DIR)/kernel8.asm
+
+.PHONY: all kernel user clean run run-gdb disasm
+
+all: kernel
+
+kernel: $(TARGET_IMG)
+
+user: $(USR_BINS)
+
+# Compile kernel assembly
+$(BUILD_DIR)/kernel/%.o: $(KERN_DIR)/%.S
+	@mkdir -p $(dir $@)
+	$(AS) $(ASFLAGS) -c $< -o $@
+
+# Compile kernel C sources
+$(BUILD_DIR)/kernel/%.o: $(KERN_DIR)/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+# Link kernel ELF and extract raw kernel8.img
+$(TARGET_ELF): $(KERN_OBJS) $(LDSCRIPT)
+	@mkdir -p $(dir $@)
+	$(LD) $(LDFLAGS) $(KERN_OBJS) -o $@
+
+$(TARGET_IMG): $(TARGET_ELF)
+	$(OBJCOPY) -O binary $< $@
+
+# Compile standalone user programs in src/usr/ (for Labs 3-5)
+$(BUILD_DIR)/usr/%: $(USR_DIR)/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(USR_CFLAGS) $(USR_LDFLAGS) $< -o $@
+
+disasm: $(TARGET_ELF)
+	$(OBJDUMP) -d -S $< > $(TARGET_ASM)
+
+# Emulate Raspberry Pi 4B in QEMU (requires QEMU 9.0+ for raspi4b machine)
+run: $(TARGET_IMG)
+	$(QEMU) -M raspi4b -cpu cortex-a72 -m 2G -smp 4 \
+		-kernel $(TARGET_IMG) \
+		-dtb bcm2711-rpi-4-b.dtb \
+		-display cocoa \
+		-serial stdio
+
+# Run QEMU paused at _start for GDB attachment (`target remote :1234`)
+run-gdb: $(TARGET_ELF) $(TARGET_IMG)
+	$(QEMU) -M raspi4b -cpu cortex-a72 -m 2G -smp 4 \
+		-kernel $(TARGET_IMG) \
+		-dtb bcm2711-rpi-4-b.dtb \
+		-display cocoa \
+		-serial stdio -S -s
+
+clean:
+	rm -rf $(BUILD_DIR)

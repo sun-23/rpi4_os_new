@@ -1,0 +1,60 @@
+#include "aarch64.h"
+#include "mbox.h"
+
+#define MBOX_BASE 0xFE00B880ULL
+#define MBOX_READ (MBOX_BASE + 0x00)
+#define MBOX_STATUS (MBOX_BASE + 0x18)
+#define MBOX_WRITE (MBOX_BASE + 0x20)
+
+#define MBOX_FULL 0x80000000U
+#define MBOX_EMPTY 0x40000000U
+
+static void dcache_clean_inval(void *addr, usize len)
+{
+    u64 ctr;
+    asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    u64 line = 4ULL << ((ctr >> 16) & 0xF);
+    u64 start = (u64)addr & ~(line - 1);
+    u64 end = (u64)addr + len;
+
+    for (u64 p = start; p < end; p += line)
+    {
+        asm volatile("dc civac, %0" : : "r"(p) : "memory");
+    }
+    arch_dsb_sy();
+}
+
+bool mbox_call(u32 *buf, u8 channel)
+{
+    u64 phys = (u64)buf;
+    // Buffer must be 16-byte aligned and fit in lower 32 bits
+    if ((phys & 0xFULL) != 0 || phys > 0xFFFFFFFFULL)
+        return false;
+
+    u32 msg = ((u32)phys & ~0xFU) | (channel & 0xFU);
+    usize buf_bytes = buf[0];
+
+    dcache_clean_inval(buf, buf_bytes);
+
+    // Wait until Mailbox TX FIFO is not full
+    while (device_get_u32(MBOX_STATUS) & MBOX_FULL)
+    {
+        arch_yield();
+    }
+    device_put_u32(MBOX_WRITE, msg);
+    arch_dsb_sy();
+
+    while (1)
+    {
+        while (device_get_u32(MBOX_STATUS) & MBOX_EMPTY)
+        {
+            arch_yield();
+        }
+        u32 resp = device_get_u32(MBOX_READ);
+        if ((resp & 0xFU) == channel && (resp & ~0xFU) == (msg & ~0xFU))
+        {
+            dcache_clean_inval(buf, buf_bytes);
+            return buf[1] == MBOX_RESPONSE_OK;
+        }
+    }
+}
