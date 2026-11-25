@@ -2,6 +2,17 @@
 #include "aarch64.h"
 #include "define.h"
 #include "uart.h"
+#include "spinlock.h"
+
+static Spinlock cons_lock;
+static volatile bool cons_locking = false;
+static volatile bool panicking = false;
+
+void printf_init(void)
+{
+    initlock(&cons_lock, "console");
+    cons_locking = true;
+}
 
 static void print_uint(u64 val, u32 base, bool uppercase)
 {
@@ -100,14 +111,22 @@ static void kvprintf(const char *fmt, va_list ap)
 
 void kprintf(const char *fmt, ...)
 {
+    bool lock = cons_locking && !panicking;
+    if (lock)
+        acquire(&cons_lock);
+
     va_list ap;
     va_start(ap, fmt);
     kvprintf(fmt, ap);
     va_end(ap);
+
+    if (lock)
+        release(&cons_lock);
 }
 
 NO_INLINE NO_RETURN void _panic(const char *file, int line)
 {
+    panicking = true;
     arch_disable_irq();
     kprintf("\n[KERNEL PANIC] cpu=%d at %s:%d\n", (int)cpuid(), file, line);
     kprintf("  ESR_EL1 = 0x%llx\n", arch_get_esr());

@@ -1,6 +1,7 @@
 #include "kalloc.h"
 #include "printf.h"
 #include "spinlock.h"
+#include "vm.h"
 
 extern char __stack_top[];
 
@@ -21,6 +22,61 @@ static void memset_zero(void *dst, usize n)
     u64 *p = (u64 *)dst;
     for (usize i = 0; i < n / 8; i++)
         p[i] = 0;
+}
+
+void *kalloc_contiguous(usize npages)
+{
+    if (npages == 0)
+        return NULL;
+    if (npages == 1)
+        return kalloc();
+
+    acquire(&kmem.lock);
+    // Walk the free list looking for `npages` adjacent physical pages.
+    // Because kinit() pushes pages in ascending order, adjacent pages sit next
+    // to each other in descending order on the freelist.
+    struct run **prev = &kmem.freelist;
+    struct run *curr = kmem.freelist;
+
+    while (curr)
+    {
+        struct run *scan = curr;
+        usize count = 1;
+        while (count < npages && scan->next &&
+               ((u64)scan - (u64)scan->next) == PGSIZE)
+        {
+            scan = scan->next;
+            count++;
+        }
+
+        if (count == npages)
+        {
+            // Unlink the entire contiguous run [curr .. scan]
+            *prev = scan->next;
+            kmem.free_pages -= npages;
+            release(&kmem.lock);
+
+            // Lowest physical address in the descending run is `scan`
+            void *base = (void *)scan;
+            memset_zero(base, npages * PGSIZE);
+            return base;
+        }
+
+        prev = &curr->next;
+        curr = curr->next;
+    }
+
+    release(&kmem.lock);
+    return NULL;
+}
+
+void *kalloc_dma(usize npages)
+{
+    void *pa = kalloc_contiguous(npages);
+    if (!pa)
+        return NULL;
+    kvm_remap_nocache((u64)pa, npages * PGSIZE);
+    return pa;
 }
 
 void kfree(void *pa)

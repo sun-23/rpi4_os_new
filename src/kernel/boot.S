@@ -50,8 +50,8 @@ el1_entry:
     msr     vbar_el1, x2
     isb
 
-    // Branch secondary cores (1, 2, 3) to parking loop
-    cbnz    x0, secondary_park
+    // Branch secondary cores (1, 2, 3) to secondary_main
+    cbnz    x0, secondary_entry
 
     // Core 0: zero out .bss
     ldr     x2, =__bss_start
@@ -65,6 +65,9 @@ bss_loop:
 bss_done:
     bl      kmain
     b       secondary_park
+
+secondary_entry:
+    bl      secondary_main
 
 secondary_park:
     wfe

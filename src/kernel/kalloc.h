@@ -14,3 +14,6 @@ void kinit(void);
 void *kalloc(void);
 void kfree(void *pa);
 usize kfree_pages_count(void);
+
+void *kalloc_contiguous(usize npages);
+void *kalloc_dma(usize npages);
