@@ -40,7 +40,9 @@ KERN_OBJS := $(patsubst $(KERN_DIR)/%.S,$(BUILD_DIR)/kernel/%.o,$(KERN_ASM)) \
 # User-space ELF binaries (one binary per .c file in src/usr/, excluding shared libs)
 USR_SRCS := $(wildcard $(USR_DIR)/*.c)
 USR_BINS := $(patsubst $(USR_DIR)/%.c,$(BUILD_DIR)/usr/%,$(USR_SRCS))
-USR_ELFS := $(patsubst $(USR_DIR)/%.c,$(BUILD_DIR)/usr/%.elf,$(USR_SRCS))
+
+USR_PROGS := init sh ls cat
+USR_ELFS  := $(addprefix $(BUILD_DIR)/usr/,$(addsuffix .elf,$(USR_PROGS)))
 
 TARGET_ELF := $(BUILD_DIR)/kernel8.elf
 TARGET_IMG := $(BUILD_DIR)/kernel8.img
@@ -78,9 +80,9 @@ $(TARGET_IMG): $(TARGET_ELF)
 # 	@mkdir -p $(dir $@)
 # 	$(CC) $(USR_CFLAGS) $(USR_LDFLAGS) $< -o $@
 
-$(BUILD_DIR)/usr/%.elf: $(USR_DIR)/%.c $(USR_DIR)/user.ld
+$(BUILD_DIR)/usr/%.elf: $(USR_DIR)/%.c $(USR_DIR)/ulib.c $(USR_DIR)/user.ld
 	@mkdir -p $(dir $@)
-	$(CC) $(USR_CFLAGS) $(USR_LDFLAGS) $< -o $@
+	$(CC) $(USR_CFLAGS) $(USR_LDFLAGS) $< $(USR_DIR)/ulib.c -o $@
 
 # Create a 64 MB FAT32 SD card image containing INIT.ELF
 $(SD_IMG): $(USR_ELFS) tools/mkfs_fat32.py

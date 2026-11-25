@@ -289,3 +289,48 @@ isize fat32_read(const FatFile *file, void *dst, u32 offset, u32 len)
 
     return (isize)read_total;
 }
+
+int fat32_read_root_entries(FatDirInfo *out, int max_entries)
+{
+    if (!fs.mounted || !out || max_entries <= 0)
+        return -1;
+
+    u8 sec[SECTOR_SIZE];
+    u32 clus = fs.root_cluster;
+    int count = 0;
+
+    while (clus >= 2 && clus < 0x0FFFFFF8U && count < max_entries)
+    {
+        u32 lba = cluster_to_lba(clus);
+        for (u32 s = 0; s < fs.sectors_per_cluster && count < max_entries; s++)
+        {
+            if (!emmc_read_blocks(lba + s, 1, sec))
+                return -1;
+            FatDirEntry *ent = (FatDirEntry *)sec;
+            for (u32 i = 0; i < SECTOR_SIZE / sizeof(FatDirEntry) && count < max_entries; i++)
+            {
+                if (ent[i].name[0] == 0x00)
+                    return count;
+                if (ent[i].name[0] == 0xE5 || (ent[i].attr & 0x0F) == 0x0F)
+                    continue;
+
+                // Format 8.3 into "NAME.EXT"
+                int pos = 0;
+                for (int k = 0; k < 8 && ent[i].name[k] != ' '; k++)
+                    out[count].name[pos++] = (char)ent[i].name[k];
+                if (ent[i].name[8] != ' ')
+                {
+                    out[count].name[pos++] = '.';
+                    for (int k = 8; k < 11 && ent[i].name[k] != ' '; k++)
+                        out[count].name[pos++] = (char)ent[i].name[k];
+                }
+                out[count].name[pos] = '\0';
+                out[count].size = ent[i].file_size;
+                out[count].attr = ent[i].attr;
+                count++;
+            }
+        }
+        clus = next_cluster(clus);
+    }
+    return count;
+}

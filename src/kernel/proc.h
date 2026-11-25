@@ -4,6 +4,7 @@
 #include "spinlock.h"
 #include "trap.h"
 #include "vm.h"
+#include "file.h"
 
 #define NPROC 64
 
@@ -42,6 +43,8 @@ typedef struct proc
     int killed;
     int xstate;
     int pid;
+
+    File *ofile[NOFILE];
 
     struct proc *parent;   // Parent process (for fork/wait)
     u64 kstack;            // Base address of 4 KB kernel stack

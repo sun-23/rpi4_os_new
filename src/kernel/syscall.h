@@ -3,6 +3,11 @@
 
 #include "trap.h"
 
+#define SYS_dup3 24
+#define SYS_openat 56
+#define SYS_close 57
+#define SYS_pipe2 59
+#define SYS_getdents64 61
 #define SYS_read 63
 #define SYS_write 64
 #define SYS_exit 93
@@ -11,5 +16,13 @@
 #define SYS_fork 220
 #define SYS_execve 221
 #define SYS_wait4 260
+#define SYS_sysinfo 400
+
+typedef struct
+{
+    u64 freemem; // Free physical memory in bytes
+    u64 nproc;   // Number of active processes (state != UNUSED)
+    u64 uptime;  // System uptime in milliseconds
+} SysInfo;
 
 void handle_sync_c(Trapframe *tf);

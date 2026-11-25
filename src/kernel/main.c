@@ -11,6 +11,7 @@
 #include "elf.h"
 #include "emmc.h"
 #include "fat32.h"
+#include "file.h"
 #include "trap.h"
 #include "syscall.h"
 
@@ -24,6 +25,7 @@ static void init_boot_thread(void)
         PANIC();
 
     fat32_list_root();
+    console_init_stdio();
 
     kprintf("init: loading /INIT.ELF...\n");
     const char *argv[] = {"/INIT.ELF", NULL};
@@ -97,6 +99,9 @@ void kmain(void)
     }
 
     proc_init();
+
+    file_init();
+
     gic_init_distributor();
     gic_init_cpu();
     timer_init(100);

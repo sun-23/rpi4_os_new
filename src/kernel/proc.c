@@ -7,6 +7,7 @@
 #include "vm.h"
 #include "spinlock.h"
 #include "string.h"
+#include "file.h"
 
 extern void trapret(void);
 extern pagetable_t kernel_pt_low; // Expose from vm.c (remove `static` on kernel_pt_low in vm.c)
@@ -63,6 +64,8 @@ void proc_init(void)
         procs[i].kstack = 0;
         procs[i].pagetable = NULL;
         procs[i].tf = NULL;
+        for (int fd = 0; fd < NOFILE; fd++)
+            procs[i].ofile[fd] = NULL;
     }
 }
 
@@ -81,6 +84,8 @@ static Proc *allocproc(void)
             p->parent = NULL;
             p->sz = 0;
             p->pagetable = NULL;
+            for (int fd = 0; fd < NOFILE; fd++)
+                p->ofile[fd] = NULL;
 
             void *ks = kalloc();
             if (!ks)
@@ -323,6 +328,15 @@ int kfork(void)
 
     acquire(&wait_lock);
     np->parent = p;
+
+    for (int fd = 0; fd < NOFILE; fd++)
+    {
+        if (p->ofile[fd])
+        {
+            np->ofile[fd] = file_dup(p->ofile[fd]);
+        }
+    }
+
     release(&wait_lock);
 
     acquire(&np->lock);
@@ -335,6 +349,15 @@ int kfork(void)
 void kthread_exit(int status)
 {
     Proc *p = myproc();
+
+    for (int fd = 0; fd < NOFILE; fd++)
+    {
+        if (p->ofile[fd])
+        {
+            file_close(p->ofile[fd]);
+            p->ofile[fd] = NULL;
+        }
+    }
 
     acquire(&wait_lock);
     // Reparent any orphaned children to init (procs[0])

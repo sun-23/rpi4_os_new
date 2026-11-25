@@ -7,25 +7,61 @@
 #include "syscall.h"
 #include "uart.h"
 #include "vm.h"
+#include "file.h"
+
+static int copyin_bytes(pagetable_t pt, void *dst, u64 uva, usize len)
+{
+    u8 *d = (u8 *)dst;
+    for (usize i = 0; i < len; i++)
+    {
+        u64 pa = walkaddr(pt, uva + i);
+        if (!pa)
+            return -1;
+        d[i] = *(u8 *)P2V(pa);
+    }
+    return 0;
+}
+
+static int copyin_str(pagetable_t pt, char *dst, u64 uva, usize max)
+{
+    if (max == 0)
+        return -1;
+    for (usize i = 0; i < max - 1; i++)
+    {
+        u64 pa = walkaddr(pt, uva + i);
+        if (!pa)
+            return -1;
+        dst[i] = *(char *)P2V(pa);
+        if (dst[i] == '\0')
+            return 0;
+    }
+    dst[max - 1] = '\0';
+    return 0;
+}
+
+static int copyout_bytes(pagetable_t pt, u64 uva, const void *src, usize len)
+{
+    const u8 *s = (const u8 *)src;
+    for (usize i = 0; i < len; i++)
+    {
+        u64 pa = walkaddr(pt, uva + i);
+        if (!pa)
+            return -1;
+        *(u8 *)P2V(pa) = s[i];
+    }
+    return 0;
+}
 
 static i64 sys_write(Trapframe *tf)
 {
     int fd = (int)tf->regs[0];
     u64 uva = tf->regs[1];
     u64 len = tf->regs[2];
-
-    if (fd != 1 && fd != 2)
-        return -1;
-
     Proc *p = myproc();
-    for (u64 i = 0; i < len; i++)
-    {
-        u64 pa = walkaddr(p->pagetable, uva + i);
-        if (!pa)
-            return -1;
-        uart_putc(*(char *)P2V(pa));
-    }
-    return (i64)len;
+
+    if (fd < 0 || fd >= NOFILE || !p->ofile[fd])
+        return -1;
+    return file_write(p->ofile[fd], uva, len);
 }
 
 static i64 sys_read(Trapframe *tf)
@@ -33,22 +69,11 @@ static i64 sys_read(Trapframe *tf)
     int fd = (int)tf->regs[0];
     u64 uva = tf->regs[1];
     u64 len = tf->regs[2];
-
-    if (fd != 0 || len == 0)
-        return -1;
-
-    // Poll PL011 UART0 RX FIFO (UART0_FR bit 4 == RXFE)
     Proc *p = myproc();
-    u64 pa = walkaddr(p->pagetable, uva);
-    if (!pa)
-        return -1;
 
-    while (device_get_u32(UART0_FR) & (1U << 4))
-    {
-        yield();
-    }
-    *(u8 *)P2V(pa) = (u8)(device_get_u32(UART0_DR) & 0xFFU);
-    return 1;
+    if (fd < 0 || fd >= NOFILE || !p->ofile[fd])
+        return -1;
+    return file_read(p->ofile[fd], uva, len);
 }
 
 static i64 sys_brk(Trapframe *tf)
@@ -81,22 +106,201 @@ static i64 sys_brk(Trapframe *tf)
 static i64 sys_execve(Trapframe *tf)
 {
     u64 path_uva = tf->regs[0];
+    u64 argv_uva = tf->regs[1];
     Proc *p = myproc();
     char path[64];
 
-    for (int i = 0; i < 63; i++)
-    {
-        u64 pa = walkaddr(p->pagetable, path_uva + (u64)i);
-        if (!pa)
-            return -1;
-        path[i] = *(char *)P2V(pa);
-        if (path[i] == '\0')
-            break;
-    }
-    path[63] = '\0';
+    if (copyin_str(p->pagetable, path, path_uva, sizeof(path)) < 0)
+        return -1;
 
-    const char *argv[2] = {path, NULL};
+    char arg_buf[15][64];
+    const char *argv[16];
+    int argc = 0;
+
+    if (argv_uva)
+    {
+        for (; argc < 15; argc++)
+        {
+            u64 str_uva = 0;
+            if (copyin_bytes(p->pagetable, &str_uva, argv_uva + (u64)argc * 8, sizeof(u64)) < 0)
+                return -1;
+            if (str_uva == 0)
+                break;
+            if (copyin_str(p->pagetable, arg_buf[argc], str_uva, sizeof(arg_buf[argc])) < 0)
+                return -1;
+            argv[argc] = arg_buf[argc];
+        }
+    }
+
+    if (argc == 0)
+    {
+        argv[0] = path;
+        argc = 1;
+    }
+    argv[argc] = NULL;
+
     return kexec(path, argv);
+}
+
+extern int pipe_alloc(File **f0, File **f1);
+
+static i64 sys_dup3(Trapframe *tf)
+{
+    int oldfd = (int)tf->regs[0];
+    int newfd = (int)tf->regs[1];
+    Proc *p = myproc();
+
+    if (oldfd < 0 || oldfd >= NOFILE || newfd < 0 || newfd >= NOFILE || !p->ofile[oldfd])
+        return -1;
+    if (oldfd == newfd)
+        return newfd;
+
+    if (p->ofile[newfd])
+    {
+        file_close(p->ofile[newfd]);
+        p->ofile[newfd] = NULL;
+    }
+    p->ofile[newfd] = file_dup(p->ofile[oldfd]);
+    return newfd;
+}
+
+static i64 sys_pipe2(Trapframe *tf)
+{
+    u64 fds_uva = tf->regs[0];
+    Proc *p = myproc();
+    File *rf = NULL, *wf = NULL;
+
+    if (pipe_alloc(&rf, &wf) < 0)
+        return -1;
+
+    int fd0 = fd_alloc(rf);
+    if (fd0 < 0)
+    {
+        file_close(rf);
+        file_close(wf);
+        return -1;
+    }
+    int fd1 = fd_alloc(wf);
+    if (fd1 < 0)
+    {
+        p->ofile[fd0] = NULL;
+        file_close(rf);
+        file_close(wf);
+        return -1;
+    }
+
+    int fds[2] = {fd0, fd1};
+    if (copyout_bytes(p->pagetable, fds_uva, fds, sizeof(fds)) < 0)
+    {
+        p->ofile[fd0] = NULL;
+        p->ofile[fd1] = NULL;
+        file_close(rf);
+        file_close(wf);
+        return -1;
+    }
+    return 0;
+}
+
+static i64 sys_openat(Trapframe *tf)
+{
+    u64 path_uva = tf->regs[1];
+    Proc *p = myproc();
+    char path[64];
+
+    if (copyin_str(p->pagetable, path, path_uva, sizeof(path)) < 0)
+        return -1;
+
+    File *f = file_alloc();
+    if (!f)
+        return -1;
+
+    if ((path[0] == '/' || path[0] == '.') && path[1] == '\0')
+    {
+        f->type = FD_FAT32;
+        f->readable = true;
+        f->is_dir = true;
+    }
+    else
+    {
+        if (!fat32_open(path, &f->fat))
+        {
+            file_close(f);
+            return -1;
+        }
+        f->type = FD_FAT32;
+        f->readable = true;
+    }
+
+    int fd = fd_alloc(f);
+    if (fd < 0)
+    {
+        file_close(f);
+        return -1;
+    }
+    return fd;
+}
+
+static i64 sys_close(Trapframe *tf)
+{
+    int fd = (int)tf->regs[0];
+    Proc *p = myproc();
+    if (fd < 0 || fd >= NOFILE || !p->ofile[fd])
+        return -1;
+
+    file_close(p->ofile[fd]);
+    p->ofile[fd] = NULL;
+    return 0;
+}
+
+static i64 sys_getdents64(Trapframe *tf)
+{
+    int fd = (int)tf->regs[0];
+    u64 buf_uva = tf->regs[1];
+    int max = (int)tf->regs[2];
+    Proc *p = myproc();
+
+    if (fd < 0 || fd >= NOFILE || !p->ofile[fd] || !p->ofile[fd]->is_dir || max <= 0)
+        return -1;
+    if (p->ofile[fd]->off > 0)
+        return 0;
+
+    if (max > 32)
+        max = 32;
+    FatDirInfo entries[32];
+    int n = fat32_read_root_entries(entries, max);
+    if (n < 0)
+        return -1;
+
+    if (copyout_bytes(p->pagetable, buf_uva, entries, (usize)n * sizeof(FatDirInfo)) < 0)
+        return -1;
+    p->ofile[fd]->off = (u32)n;
+    return n;
+}
+
+static i64 sys_sysinfo(Trapframe *tf)
+{
+    u64 info_uva = tf->regs[0];
+    if (!info_uva)
+        return -1;
+
+    u64 active = 0;
+    for (int i = 0; i < NPROC; i++)
+    {
+        acquire(&procs[i].lock);
+        if (procs[i].state != UNUSED)
+            active++;
+        release(&procs[i].lock);
+    }
+
+    u64 freq = get_clock_frequency();
+    SysInfo info = {
+        .freemem = (u64)kfree_pages_count() * PGSIZE,
+        .nproc = active,
+        .uptime = freq ? (get_timestamp() * 1000ULL) / freq : 0,
+    };
+
+    Proc *p = myproc();
+    return copyout_bytes(p->pagetable, info_uva, &info, sizeof(info));
 }
 
 void handle_sync_c(Trapframe *tf)
@@ -115,6 +319,21 @@ void handle_sync_c(Trapframe *tf)
 
         switch (num)
         {
+        case SYS_dup3:
+            ret = sys_dup3(tf);
+            break;
+        case SYS_openat:
+            ret = sys_openat(tf);
+            break;
+        case SYS_close:
+            ret = sys_close(tf);
+            break;
+        case SYS_pipe2:
+            ret = sys_pipe2(tf);
+            break;
+        case SYS_getdents64:
+            ret = sys_getdents64(tf);
+            break;
         case SYS_read:
             ret = sys_read(tf);
             break;
@@ -138,6 +357,9 @@ void handle_sync_c(Trapframe *tf)
             break;
         case SYS_wait4:
             ret = kwait((int *)tf->regs[0]);
+            break;
+        case SYS_sysinfo:
+            ret = sys_sysinfo(tf);
             break;
         default:
             kprintf("syscall: unknown sysnum %llu (pid %d)\n", num, myproc()->pid);

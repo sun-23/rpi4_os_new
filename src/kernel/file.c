@@ -1,0 +1,199 @@
+#include "aarch64.h"
+#include "file.h"
+#include "kalloc.h"
+#include "proc.h"
+#include "uart.h"
+#include "vm.h"
+
+extern void pipe_close(Pipe *pi, bool writable);
+extern isize pipe_read(Pipe *pi, u64 uva, u64 len);
+extern isize pipe_write(Pipe *pi, u64 uva, u64 len);
+
+static struct
+{
+    Spinlock lock;
+    File file[NFILE];
+} ftable;
+
+void file_init(void)
+{
+    initlock(&ftable.lock, "ftable");
+    for (int i = 0; i < NFILE; i++)
+    {
+        ftable.file[i].type = FD_NONE;
+        ftable.file[i].ref = 0;
+    }
+}
+
+File *file_alloc(void)
+{
+    acquire(&ftable.lock);
+    for (int i = 0; i < NFILE; i++)
+    {
+        if (ftable.file[i].ref == 0)
+        {
+            ftable.file[i].ref = 1;
+            ftable.file[i].type = FD_NONE;
+            ftable.file[i].readable = false;
+            ftable.file[i].writable = false;
+            ftable.file[i].pipe = NULL;
+            ftable.file[i].off = 0;
+            ftable.file[i].is_dir = false;
+            release(&ftable.lock);
+            return &ftable.file[i];
+        }
+    }
+    release(&ftable.lock);
+    return NULL;
+}
+
+File *file_dup(File *f)
+{
+    acquire(&ftable.lock);
+    if (f->ref < 1)
+        PANIC();
+    f->ref++;
+    release(&ftable.lock);
+    return f;
+}
+
+void file_close(File *f)
+{
+    acquire(&ftable.lock);
+    if (f->ref < 1)
+        PANIC();
+    if (--f->ref > 0)
+    {
+        release(&ftable.lock);
+        return;
+    }
+    File copy = *f;
+    f->ref = 0;
+    f->type = FD_NONE;
+    release(&ftable.lock);
+
+    if (copy.type == FD_PIPE)
+    {
+        pipe_close(copy.pipe, copy.writable);
+    }
+}
+
+int fd_alloc(File *f)
+{
+    Proc *p = myproc();
+    for (int fd = 0; fd < NOFILE; fd++)
+    {
+        if (p->ofile[fd] == NULL)
+        {
+            p->ofile[fd] = f;
+            return fd;
+        }
+    }
+    return -1;
+}
+
+void console_init_stdio(void)
+{
+    Proc *p = myproc();
+    for (int fd = 0; fd < 3; fd++)
+    {
+        if (!p->ofile[fd])
+        {
+            File *f = file_alloc();
+            f->type = FD_CONSOLE;
+            f->readable = (fd == 0);
+            f->writable = (fd != 0);
+            p->ofile[fd] = f;
+        }
+    }
+}
+
+isize file_read(File *f, u64 uva, u64 len)
+{
+    if (!f->readable)
+        return -1;
+
+    Proc *p = myproc();
+    if (f->type == FD_CONSOLE)
+    {
+        if (len == 0)
+            return 0;
+        u64 pa = walkaddr(p->pagetable, uva);
+        if (!pa)
+            return -1;
+
+        while (device_get_u32(P2V(0xFE201018ULL)) & (1U << 4))
+        {
+            yield();
+        }
+        *(u8 *)P2V(pa) = (u8)(device_get_u32(P2V(0xFE201000ULL)) & 0xFFU);
+        return 1;
+    }
+
+    if (f->type == FD_PIPE)
+    {
+        return pipe_read(f->pipe, uva, len);
+    }
+
+    if (f->type == FD_FAT32)
+    {
+        if (f->is_dir)
+            return -1;
+        char *kbuf = (char *)kalloc();
+        if (!kbuf)
+            return -1;
+
+        u64 done = 0;
+        while (done < len)
+        {
+            u32 chunk = (u32)MIN(len - done, (u64)PGSIZE);
+            isize r = fat32_read(&f->fat, kbuf, f->off, chunk);
+            if (r <= 0)
+                break;
+            for (isize k = 0; k < r; k++)
+            {
+                u64 pa = walkaddr(p->pagetable, uva + done + (u64)k);
+                if (!pa)
+                {
+                    kfree(kbuf);
+                    return -1;
+                }
+                *(char *)P2V(pa) = kbuf[k];
+            }
+            f->off += (u32)r;
+            done += (u64)r;
+            if ((u32)r < chunk)
+                break;
+        }
+        kfree(kbuf);
+        return (isize)done;
+    }
+
+    return -1;
+}
+
+isize file_write(File *f, u64 uva, u64 len)
+{
+    if (!f->writable)
+        return -1;
+
+    Proc *p = myproc();
+    if (f->type == FD_CONSOLE)
+    {
+        for (u64 i = 0; i < len; i++)
+        {
+            u64 pa = walkaddr(p->pagetable, uva + i);
+            if (!pa)
+                return -1;
+            uart_putc(*(char *)P2V(pa));
+        }
+        return (isize)len;
+    }
+
+    if (f->type == FD_PIPE)
+    {
+        return pipe_write(f->pipe, uva, len);
+    }
+
+    return -1;
+}

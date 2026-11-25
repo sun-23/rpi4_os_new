@@ -1,0 +1,161 @@
+#include "ulib.h"
+#include <stdarg.h>
+
+static inline i64 syscall3(u64 num, u64 a0, u64 a1, u64 a2)
+{
+    register u64 x8 asm("x8") = num;
+    register u64 x0 asm("x0") = a0;
+    register u64 x1 asm("x1") = a1;
+    register u64 x2 asm("x2") = a2;
+    asm volatile("svc #0"
+                 : "+r"(x0)
+                 : "r"(x1), "r"(x2), "r"(x8)
+                 : "memory");
+    return (i64)x0;
+}
+
+i64 read(int fd, void *buf, usize len) { return syscall3(63, (u64)fd, (u64)buf, len); }
+i64 write(int fd, const void *buf, usize len) { return syscall3(64, (u64)fd, (u64)buf, len); }
+int open(const char *path, int flags) { return (int)syscall3(56, (u64)-100, (u64)path, (u64)flags); }
+int close(int fd) { return (int)syscall3(57, (u64)fd, 0, 0); }
+int pipe(int fds[2]) { return (int)syscall3(59, (u64)fds, 0, 0); }
+int dup2(int oldfd, int newfd) { return (int)syscall3(24, (u64)oldfd, (u64)newfd, 0); }
+int fork(void) { return (int)syscall3(220, 0, 0, 0); }
+int exec(const char *path, const char *const argv[]) { return (int)syscall3(221, (u64)path, (u64)argv, 0); }
+int wait(int *status) { return (int)syscall3(260, (u64)status, 0, 0); }
+int getpid(void) { return (int)syscall3(172, 0, 0, 0); }
+int getdents(int fd, DirEntry *buf, int max) { return (int)syscall3(61, (u64)fd, (u64)buf, (u64)max); }
+int sysinfo(SysInfo *info) { return (int)syscall3(400, (u64)info, 0, 0); }
+
+void exit(int status)
+{
+    syscall3(93, (u64)status, 0, 0);
+    while (1)
+    {
+    }
+}
+
+usize strlen(const char *s)
+{
+    usize n = 0;
+    while (s[n])
+        n++;
+    return n;
+}
+
+int strcmp(const char *s1, const char *s2)
+{
+    while (*s1 && *s1 == *s2)
+    {
+        s1++;
+        s2++;
+    }
+    return (int)(u8)*s1 - (int)(u8)*s2;
+}
+
+char *strcpy(char *dst, const char *src)
+{
+    char *r = dst;
+    while ((*dst++ = *src++))
+    {
+    }
+    return r;
+}
+
+static void print_uint(u64 val, int base)
+{
+    char buf[32];
+    const char *digits = "0123456789abcdef";
+    int i = 0;
+    if (val == 0)
+    {
+        write(1, "0", 1);
+        return;
+    }
+    while (val > 0)
+    {
+        buf[i++] = digits[val % (u64)base];
+        val /= (u64)base;
+    }
+    while (i > 0)
+    {
+        write(1, &buf[--i], 1);
+    }
+}
+
+void printf(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    for (const char *p = fmt; *p; p++)
+    {
+        if (*p != '%')
+        {
+            write(1, p, 1);
+            continue;
+        }
+        p++;
+        bool left_align = false;
+        if (*p == '-')
+        {
+            left_align = true;
+            p++;
+        }
+        int width = 0;
+        while (*p >= '0' && *p <= '9')
+        {
+            width = width * 10 + (*p - '0');
+            p++;
+        }
+        bool is_long = false;
+        while (*p == 'l')
+        {
+            is_long = true;
+            p++;
+        }
+
+        if (*p == 's')
+        {
+            const char *s = va_arg(ap, const char *);
+            if (!s)
+                s = "(null)";
+            int len = (int)strlen(s);
+            if (!left_align)
+            {
+                for (int i = len; i < width; i++)
+                    write(1, " ", 1);
+            }
+            write(1, s, (usize)len);
+            if (left_align)
+            {
+                for (int i = len; i < width; i++)
+                    write(1, " ", 1);
+            }
+        }
+        else if (*p == 'd')
+        {
+            i64 v = is_long ? va_arg(ap, i64) : (i64)va_arg(ap, int);
+            if (v < 0)
+            {
+                write(1, "-", 1);
+                v = -v;
+            }
+            print_uint((u64)v, 10);
+        }
+        else if (*p == 'u')
+        {
+            u64 v = is_long ? va_arg(ap, u64) : (u64)va_arg(ap, u32);
+            print_uint(v, 10);
+        }
+        else if (*p == 'x')
+        {
+            u64 v = is_long ? va_arg(ap, u64) : (u64)va_arg(ap, u32);
+            print_uint(v, 16);
+        }
+        else if (*p == '%')
+        {
+            write(1, "%", 1);
+        }
+    }
+    va_end(ap);
+}

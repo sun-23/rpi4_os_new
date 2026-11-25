@@ -1,0 +1,39 @@
+#pragma once
+
+#include "define.h"
+#include "fat32.h"
+#include "spinlock.h"
+
+#define NOFILE 16
+#define NFILE 128
+
+typedef enum
+{
+    FD_NONE = 0,
+    FD_CONSOLE,
+    FD_PIPE,
+    FD_FAT32,
+} FileType;
+
+typedef struct pipe Pipe;
+
+typedef struct file
+{
+    FileType type;
+    int ref; // Reference count (shared across fork/dup)
+    bool readable;
+    bool writable;
+    Pipe *pipe;  // FD_PIPE
+    FatFile fat; // FD_FAT32
+    u32 off;     // Current byte offset in FD_FAT32
+    bool is_dir; // Root directory flag for `ls`
+} File;
+
+void file_init(void);
+File *file_alloc(void);
+File *file_dup(File *f);
+void file_close(File *f);
+isize file_read(File *f, u64 uva, u64 len);
+isize file_write(File *f, u64 uva, u64 len);
+int fd_alloc(File *f);
+void console_init_stdio(void);
