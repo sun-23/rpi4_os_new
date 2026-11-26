@@ -15,8 +15,10 @@
 #define SYS_brk 214
 #define SYS_fork 220
 #define SYS_execve 221
+#define SYS_mmap 222
 #define SYS_wait4 260
 #define SYS_sysinfo 400
+#define SYS_fb_info 401
 
 typedef struct
 {

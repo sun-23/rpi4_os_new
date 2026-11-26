@@ -8,6 +8,9 @@
 #include "uart.h"
 #include "vm.h"
 #include "file.h"
+#include "fb.h"
+
+#define USER_MMAP_BASE 0x40000000ULL
 
 static int copyin_bytes(pagetable_t pt, void *dst, u64 uva, usize len)
 {
@@ -201,6 +204,17 @@ static i64 sys_pipe2(Trapframe *tf)
     return 0;
 }
 
+static bool path_is_fb0(const char *p)
+{
+    const char *t = "/dev/fb0";
+    for (int i = 0; t[i] || p[i]; i++)
+    {
+        if (t[i] != p[i])
+            return false;
+    }
+    return true;
+}
+
 static i64 sys_openat(Trapframe *tf)
 {
     u64 path_uva = tf->regs[1];
@@ -214,7 +228,19 @@ static i64 sys_openat(Trapframe *tf)
     if (!f)
         return -1;
 
-    if ((path[0] == '/' || path[0] == '.') && path[1] == '\0')
+    if (path_is_fb0(path))
+    {
+        const Framebuffer *fb = fb_get_info();
+        if (!fb || !fb->addr)
+        {
+            file_close(f);
+            return -1;
+        }
+        f->type = FD_FB0;
+        f->readable = true;
+        f->writable = true;
+    }
+    else if ((path[0] == '/' || path[0] == '.') && path[1] == '\0')
     {
         f->type = FD_FAT32;
         f->readable = true;
@@ -303,6 +329,56 @@ static i64 sys_sysinfo(Trapframe *tf)
     return copyout_bytes(p->pagetable, info_uva, &info, sizeof(info));
 }
 
+static i64 sys_fb_info(Trapframe *tf)
+{
+    u64 info_uva = tf->regs[0];
+    const Framebuffer *fb = fb_get_info();
+    if (!info_uva || !fb || !fb->addr)
+        return -1;
+
+    u32 size = fb->size ? fb->size : (fb->pitch * fb->height);
+    struct
+    {
+        u32 width;
+        u32 height;
+        u32 pitch;
+        u32 depth;
+        u32 size;
+    } uinfo = {fb->width, fb->height, fb->pitch, fb->depth, size};
+
+    return copyout_bytes(myproc()->pagetable, info_uva, &uinfo, sizeof(uinfo));
+}
+
+static i64 sys_mmap(Trapframe *tf)
+{
+    u64 length = tf->regs[1];
+    int fd = (int)tf->regs[4];
+    u64 offset = tf->regs[5];
+    Proc *p = myproc();
+
+    if (fd < 0 || fd >= NOFILE || !p->ofile[fd] || p->ofile[fd]->type != FD_FB0)
+        return -1;
+
+    const Framebuffer *fb = fb_get_info();
+    if (!fb || !fb->addr)
+        return -1;
+
+    u32 total_size = fb->size ? fb->size : (fb->pitch * fb->height);
+    u64 map_len = PGROUNDUP(length ? length : total_size);
+    if (offset >= total_size || offset + map_len > PGROUNDUP(total_size))
+        return -1;
+
+    u64 phys_base = V2P((u64)fb->addr);
+    u64 pa = PGROUNDDOWN(phys_base + offset);
+    u64 va = USER_MMAP_BASE;
+
+    if (mappages(p->pagetable, va, map_len, pa, PTE_USER_DMA) < 0)
+        return -1;
+
+    arch_tlbi_vmalle1is();
+    return (i64)va;
+}
+
 void handle_sync_c(Trapframe *tf)
 {
     u64 esr = arch_get_esr();
@@ -360,6 +436,12 @@ void handle_sync_c(Trapframe *tf)
             break;
         case SYS_sysinfo:
             ret = sys_sysinfo(tf);
+            break;
+        case SYS_mmap:
+            ret = sys_mmap(tf);
+            break;
+        case SYS_fb_info:
+            ret = sys_fb_info(tf);
             break;
         default:
             kprintf("syscall: unknown sysnum %llu (pid %d)\n", num, myproc()->pid);

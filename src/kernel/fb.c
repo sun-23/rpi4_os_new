@@ -64,7 +64,8 @@ bool fb_init(u32 width, u32 height, u32 depth)
     fb_state.height = mbox_buf[6];
     fb_state.depth = mbox_buf[15];
     fb_state.addr = (u8 *)P2V((u64)(bus_addr & 0x3FFFFFFFU));
-    fb_state.size = mbox_buf[24];
+    u32 calc_size = fb_state.pitch * fb_state.height;
+    fb_state.size = (mbox_buf[24] > calc_size) ? mbox_buf[24] : calc_size;
     fb_state.pitch = mbox_buf[28];
 
     kprintf("fb: %ux%u (%u-bit), pitch=%u, addr=%p, size=%u\n",

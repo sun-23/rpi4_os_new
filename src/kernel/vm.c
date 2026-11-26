@@ -179,7 +179,13 @@ static void freewalk(pagetable_t pt, int level)
             }
             else if (level == 3)
             {
-                kfree((void *)P2V(child));
+                if (child < PHYSTOP)
+                    kfree((void *)P2V(child));
+                /* When fbdemo.elf exits, uvm_free() calls freewalk() on p->pagetable. 
+                Because /dev/fb0 pages belong to the VideoCore GPU memory split 
+                (0x3B00_0000–0x4000_0000, outside kalloc's [PGROUNDUP(__stack_top), P2V(PHYSTOP)) pool), 
+                freewalk() must not call kfree((void *)P2V(child)) 
+                on physical addresses >= PHYSTOP! */
             }
             pt[i] = 0;
         }

@@ -13,6 +13,7 @@ typedef enum
     FD_CONSOLE,
     FD_PIPE,
     FD_FAT32,
+    FD_FB0,
 } FileType;
 
 typedef struct pipe Pipe;

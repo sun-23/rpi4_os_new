@@ -14,6 +14,33 @@ static inline i64 syscall3(u64 num, u64 a0, u64 a1, u64 a2)
     return (i64)x0;
 }
 
+static inline i64 syscall6(u64 num, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5)
+{
+    register u64 x8 asm("x8") = num;
+    register u64 x0 asm("x0") = a0;
+    register u64 x1 asm("x1") = a1;
+    register u64 x2 asm("x2") = a2;
+    register u64 x3 asm("x3") = a3;
+    register u64 x4 asm("x4") = a4;
+    register u64 x5 asm("x5") = a5;
+    asm volatile("svc #0"
+                 : "+r"(x0)
+                 : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8)
+                 : "memory");
+    return (i64)x0;
+}
+
+int fb_info(FbInfo *info)
+{
+    return (int)syscall3(401, (u64)info, 0, 0);
+}
+
+void *mmap(void *addr, usize length, int prot, int flags, int fd, u64 offset)
+{
+    i64 res = syscall6(222, (u64)addr, length, (u64)prot, (u64)flags, (u64)fd, offset);
+    return (res < 0) ? (void *)-1 : (void *)res;
+}
+
 i64 read(int fd, void *buf, usize len) { return syscall3(63, (u64)fd, (u64)buf, len); }
 i64 write(int fd, const void *buf, usize len) { return syscall3(64, (u64)fd, (u64)buf, len); }
 int open(const char *path, int flags) { return (int)syscall3(56, (u64)-100, (u64)path, (u64)flags); }

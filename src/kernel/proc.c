@@ -279,6 +279,11 @@ static int uvm_copy_tree(pagetable_t src, pagetable_t dst, int level, u64 va_pre
         }
         else if (level == 3)
         {
+            /* skip duplicating device/framebuffer pages (if (pa >= PHYSTOP) continue;)
+            if a process with an active framebuffer mapping calls fork(). */
+            if (pa >= PHYSTOP)
+                continue;
+
             void *mem = kalloc();
             if (!mem)
                 return -1;

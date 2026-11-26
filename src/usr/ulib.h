@@ -10,6 +10,10 @@ typedef unsigned long long usize;
 
 #define O_RDONLY 0
 
+#define PROT_READ 0x1
+#define PROT_WRITE 0x2
+#define MAP_SHARED 0x01
+
 typedef struct
 {
     char name[16];
@@ -23,6 +27,18 @@ typedef struct
     u64 nproc;
     u64 uptime;
 } SysInfo;
+
+typedef struct
+{
+    u32 width;
+    u32 height;
+    u32 pitch;
+    u32 depth;
+    u32 size;
+} FbInfo;
+
+int fb_info(FbInfo *info);
+void *mmap(void *addr, usize length, int prot, int flags, int fd, u64 offset);
 
 i64 read(int fd, void *buf, usize len);
 i64 write(int fd, const void *buf, usize len);

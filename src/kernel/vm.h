@@ -49,6 +49,9 @@
 #define PTE_USER_RW (PTE_VALID | PTE_PAGE | PTE_AF | PTE_SH_INNER | \
                      PTE_AP_RW_ALL | PTE_NG | PTE_PXN | PTE_UXN | PTE_ATTR_IDX(MT_NORMAL))
 
+#define PTE_USER_DMA (PTE_VALID | PTE_PAGE | PTE_AF | PTE_SH_OUTER | \
+                      PTE_AP_RW_ALL | PTE_NG | PTE_PXN | PTE_UXN | PTE_ATTR_IDX(MT_NORMAL_NC))
+
 #define PTE_ADDR_MASK 0x0000FFFFFFFFF000ULL
 
 typedef u64 *pagetable_t;

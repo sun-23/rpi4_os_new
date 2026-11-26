@@ -93,9 +93,9 @@ void kmain(void)
     kvm_init();
     kvm_init_hart(); // Enable MMU + L1/L2 caches on Core 0
 
-    if (fb_init(1024, 768, 32))
+    if (fb_init(1920, 1080, 32))
     {
-        fb_draw_test_pattern();
+        // fb_draw_test_pattern();
     }
 
     proc_init();
