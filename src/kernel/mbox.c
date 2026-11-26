@@ -59,3 +59,17 @@ bool mbox_call(u32 *buf, u8 channel)
         }
     }
 }
+
+bool mbox_notify_xhci_reset(u32 bdf_addr)
+{
+    u32 __attribute__((aligned(16))) buf[8];
+    buf[0] = 8 * 4;
+    buf[1] = MBOX_REQUEST;
+    buf[2] = TAG_NOTIFY_XHCI_RESET;
+    buf[3] = 4;
+    buf[4] = 4;
+    buf[5] = bdf_addr; // (bus << 20) | (dev << 15) | (fn << 12) = 0x00100000
+    buf[6] = TAG_LAST;
+    buf[7] = 0;
+    return mbox_call(buf, MBOX_CH_PROP);
+}

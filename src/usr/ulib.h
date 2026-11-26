@@ -8,7 +8,10 @@ typedef unsigned long long u64;
 typedef long long i64;
 typedef unsigned long long usize;
 
-#define O_RDONLY 0
+#define O_RDONLY 0x000
+#define O_WRONLY 0x001
+#define O_RDWR 0x002
+#define O_NONBLOCK 0x800
 
 #define PROT_READ 0x1
 #define PROT_WRITE 0x2
@@ -36,6 +39,14 @@ typedef struct
     u32 depth;
     u32 size;
 } FbInfo;
+
+typedef struct
+{
+    signed char dx;
+    signed char dy;
+    u8 buttons;
+    u8 pad;
+} MouseEvent;
 
 int fb_info(FbInfo *info);
 void *mmap(void *addr, usize length, int prot, int flags, int fd, u64 offset);

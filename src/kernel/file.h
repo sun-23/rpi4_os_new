@@ -7,6 +7,11 @@
 #define NOFILE 16
 #define NFILE 128
 
+#define O_RDONLY 0x000
+#define O_WRONLY 0x001
+#define O_RDWR 0x002
+#define O_NONBLOCK 0x800
+
 typedef enum
 {
     FD_NONE = 0,
@@ -14,6 +19,7 @@ typedef enum
     FD_PIPE,
     FD_FAT32,
     FD_FB0,
+    FD_MOUSE0,
 } FileType;
 
 typedef struct pipe Pipe;
@@ -28,6 +34,7 @@ typedef struct file
     FatFile fat; // FD_FAT32
     u32 off;     // Current byte offset in FD_FAT32
     bool is_dir; // Root directory flag for `ls`
+    bool nonblock; // O_NONBLOCK flag
 } File;
 
 void file_init(void);

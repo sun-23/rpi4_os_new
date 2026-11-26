@@ -15,6 +15,10 @@
 #include "trap.h"
 #include "syscall.h"
 
+#include "usbhid.h"
+#include "xhci.h"
+#include "pcie.h"
+
 extern void trapret(void);
 
 static void init_boot_thread(void)
@@ -109,6 +113,12 @@ void kmain(void)
 
     // Wake up Cortex-A72 Cores 1, 2, and 3
     smp_init();
+
+    usbhid_init();
+    if (pcie_init())
+    {
+        xhci_init();
+    }
 
     /* Make sure kthread_create("init", init_boot_thread) is the first process
      created in kmain() so it gets procs[0] and pid == 1 */

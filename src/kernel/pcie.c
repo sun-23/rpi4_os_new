@@ -1,0 +1,190 @@
+// src/kernel/pcie.c
+#include "aarch64.h"
+#include "mbox.h"
+#include "pcie.h"
+#include "printf.h"
+#include "vm.h"
+
+#define PCIE_BASE P2V(0xFD500000ULL)
+#define PCIE_MISC_MISC_CTRL 0x4008UL
+#define PCIE_MISC_CPU_2_PCIE_MEM_WIN0_LO 0x400CUL
+#define PCIE_MISC_CPU_2_PCIE_MEM_WIN0_HI 0x4010UL
+#define PCIE_MISC_RC_BAR1_CONFIG_LO 0x402CUL
+#define PCIE_MISC_RC_BAR2_CONFIG_LO 0x4034UL
+#define PCIE_MISC_RC_BAR2_CONFIG_HI 0x4038UL
+#define PCIE_MISC_RC_BAR3_CONFIG_LO 0x403CUL
+#define PCIE_MISC_PCIE_STATUS 0x4068UL
+#define PCIE_MISC_CPU_2_PCIE_MEM_WIN0_BASE_LIMIT 0x4070UL
+#define PCIE_MISC_CPU_2_PCIE_MEM_WIN0_BASE_HI 0x4080UL
+#define PCIE_MISC_CPU_2_PCIE_MEM_WIN0_LIMIT_HI 0x4084UL
+#define PCIE_MISC_UBUS_BAR2_CONFIG_REMAP 0x40ACUL
+#define PCIE_MISC_HARD_PCIE_HARD_DEBUG 0x4204UL
+#define PCIE_EXT_CFG_DATA 0x8000UL
+#define PCIE_EXT_CFG_INDEX 0x9000UL
+#define PCIE_RGR1_SW_INIT_1 0x9210UL
+
+#define PCIE_STATUS_PHYLINKUP (1U << 4)
+#define PCIE_STATUS_DL_ACTIVE (1U << 5)
+
+#define PCIE_MISC_CTRL_SCB_ACCESS_EN (1U << 12)
+#define PCIE_MISC_CTRL_CFG_READ_UR_MODE (1U << 13)
+#define PCIE_MISC_CTRL_MAX_BURST_128 (0U << 20)
+#define PCIE_MISC_CTRL_SCB0_SIZE_SHIFT 27
+#define PCIE_MISC_CTRL_SCB0_SIZE_MASK (0x1FU << PCIE_MISC_CTRL_SCB0_SIZE_SHIFT)
+
+#define PCIE_HARD_DEBUG_CLKREQ_DEBUG_ENABLE (1U << 1)
+#define PCIE_HARD_DEBUG_SERDES_IDDQ (1U << 27)
+
+#define VL805_BUS 1U
+#define VL805_DEV 0U
+#define VL805_FN 0U
+#define VL805_BDF_ADDR ((VL805_BUS << 20) | (VL805_DEV << 15) | (VL805_FN << 12))
+
+static void delay_ms(u32 ms)
+{
+    u64 freq = get_clock_frequency();
+    u64 ticks = (freq / 1000ULL) * (u64)ms;
+    u64 start = get_timestamp();
+    while ((get_timestamp() - start) < ticks)
+    {
+        asm volatile("nop");
+    }
+}
+
+u32 pci_cfg_read32(u32 bus, u32 dev, u32 fn, u32 reg)
+{
+    if (bus == 0)
+    {
+        if (dev != 0)
+            return 0xFFFFFFFFU;
+        return device_get_u32(PCIE_BASE + (reg & ~3UL));
+    }
+    u32 idx = (bus << 20) | (dev << 15) | (fn << 12);
+    device_put_u32(PCIE_BASE + PCIE_EXT_CFG_INDEX, idx);
+    return device_get_u32(PCIE_BASE + PCIE_EXT_CFG_DATA + (reg & ~3UL));
+}
+
+void pci_cfg_write32(u32 bus, u32 dev, u32 fn, u32 reg, u32 val)
+{
+    if (bus == 0)
+    {
+        if (dev != 0)
+            return;
+        device_put_u32(PCIE_BASE + (reg & ~3UL), val);
+        return;
+    }
+    u32 idx = (bus << 20) | (dev << 15) | (fn << 12);
+    device_put_u32(PCIE_BASE + PCIE_EXT_CFG_INDEX, idx);
+    device_put_u32(PCIE_BASE + PCIE_EXT_CFG_DATA + (reg & ~3UL), val);
+}
+
+bool pcie_init(void)
+{
+    kprintf("pcie: initializing BCM2711 PCIe Root Complex...\n");
+
+    // 1. Assert bridge soft reset (bit 1) + downstream PERST# (bit 0)
+    device_put_u32(PCIE_BASE + PCIE_RGR1_SW_INIT_1, 0x3U);
+    delay_ms(10);
+
+    // 2. Release bridge soft reset while holding VL805 in PERST#
+    device_put_u32(PCIE_BASE + PCIE_RGR1_SW_INIT_1, 0x1U);
+    delay_ms(10);
+
+    // 3. Power up SerDes (clear SERDES_IDDQ) and enable CLKREQ# debug (rsta2/circle)
+    u32 dbg = device_get_u32(PCIE_BASE + PCIE_MISC_HARD_PCIE_HARD_DEBUG);
+    dbg &= ~PCIE_HARD_DEBUG_SERDES_IDDQ;
+    device_put_u32(PCIE_BASE + PCIE_MISC_HARD_PCIE_HARD_DEBUG, dbg);
+    delay_ms(10);
+
+    // 4. Configure Inbound DMA Window (RC_BAR2): PCIe 0x0 .. 0xFFFFFFFF -> ARM RAM 0x0
+    // Size encoding 0x11 = 4 GB (2^(17 + 15)); enable bit 0 in UBUS_BAR2_CONFIG_REMAP
+    device_put_u32(PCIE_BASE + PCIE_MISC_RC_BAR1_CONFIG_LO, 0);
+    device_put_u32(PCIE_BASE + PCIE_MISC_RC_BAR2_CONFIG_LO, 0x11U);
+    device_put_u32(PCIE_BASE + PCIE_MISC_RC_BAR2_CONFIG_HI, 0);
+    device_put_u32(PCIE_BASE + PCIE_MISC_UBUS_BAR2_CONFIG_REMAP, 0x1U);
+    device_put_u32(PCIE_BASE + PCIE_MISC_RC_BAR3_CONFIG_LO, 0);
+
+    u32 mctrl = device_get_u32(PCIE_BASE + PCIE_MISC_MISC_CTRL);
+    mctrl &= ~(PCIE_MISC_CTRL_SCB0_SIZE_MASK | (3U << 20));
+    mctrl |= (0x11U << PCIE_MISC_CTRL_SCB0_SIZE_SHIFT) |
+             PCIE_MISC_CTRL_MAX_BURST_128 |
+             PCIE_MISC_CTRL_SCB_ACCESS_EN |
+             PCIE_MISC_CTRL_CFG_READ_UR_MODE;
+    device_put_u32(PCIE_BASE + PCIE_MISC_MISC_CTRL, mctrl);
+
+    // 5. Configure Outbound Memory Window 0:
+    // Maps CPU physical 0x600000000 .. 0x6000FFFFF (1 MB) -> PCIe 0xF8000000 .. 0xF80FFFFF
+    // so P2V(0x600000000) maps 1:1 to VL805 BAR0 (0xF8000000)!
+    u32 cpu_base_mb = (u32)(PCIE_MMIO_BASE / 0x100000ULL);
+    u32 cpu_limit_mb = (u32)((PCIE_MMIO_BASE + PCIE_MMIO_SIZE - 1ULL) / 0x100000ULL);
+    device_put_u32(PCIE_BASE + PCIE_MISC_CPU_2_PCIE_MEM_WIN0_BASE_LIMIT,
+                   ((cpu_limit_mb & 0xFFFU) << 20) | ((cpu_base_mb & 0xFFFU) << 4));
+    device_put_u32(PCIE_BASE + PCIE_MISC_CPU_2_PCIE_MEM_WIN0_BASE_HI, cpu_base_mb >> 12);
+    device_put_u32(PCIE_BASE + PCIE_MISC_CPU_2_PCIE_MEM_WIN0_LIMIT_HI, cpu_limit_mb >> 12);
+    device_put_u32(PCIE_BASE + PCIE_MISC_CPU_2_PCIE_MEM_WIN0_HI, 0);
+    device_put_u32(PCIE_BASE + PCIE_MISC_CPU_2_PCIE_MEM_WIN0_LO, VL805_BAR0_PCI_ADDR);
+
+    // 6. Deassert PERST# and wait 100 ms per PCIe spec for link training
+    device_put_u32(PCIE_BASE + PCIE_RGR1_SW_INIT_1, 0);
+    delay_ms(100);
+
+    bool link_up = false;
+    for (int i = 0; i < 100; i++)
+    {
+        u32 st = device_get_u32(PCIE_BASE + PCIE_MISC_PCIE_STATUS);
+        if ((st & (PCIE_STATUS_PHYLINKUP | PCIE_STATUS_DL_ACTIVE)) ==
+            (PCIE_STATUS_PHYLINKUP | PCIE_STATUS_DL_ACTIVE))
+        {
+            link_up = true;
+            break;
+        }
+        delay_ms(1);
+    }
+
+    if (!link_up)
+    {
+        kprintf("pcie: link down (no downstream endpoint detected)\n");
+        return false;
+    }
+
+    // Enable CLKREQ# debug once link is up (matches rsta2/circle)
+    dbg = device_get_u32(PCIE_BASE + PCIE_MISC_HARD_PCIE_HARD_DEBUG);
+    dbg |= PCIE_HARD_DEBUG_CLKREQ_DEBUG_ENABLE;
+    device_put_u32(PCIE_BASE + PCIE_MISC_HARD_PCIE_HARD_DEBUG, dbg);
+
+    // 7. Configure Root Port (00:00.0) Bus Routing (0 -> 1) & Memory Window (0xC000..0xC000)
+    pci_cfg_write32(0, 0, 0, 0x18, 0x00010100U);
+    pci_cfg_write32(0, 0, 0, 0x20, 0xC000C000U);
+    u32 rc_cmd = pci_cfg_read32(0, 0, 0, 0x04);
+    pci_cfg_write32(0, 0, 0, 0x04, rc_cmd | 0x06U);
+
+    // 8. Probe Endpoint 01:00.0 (Real Pi 4B: 0x1106:0x3483 | QEMU: 0x1b36:0x000d)
+    u32 id = pci_cfg_read32(VL805_BUS, VL805_DEV, VL805_FN, 0x00);
+    u16 vid = (u16)(id & 0xFFFFU);
+    u16 did = (u16)((id >> 16) & 0xFFFFU);
+    kprintf("pcie: link up! endpoint 01:00.0 VID=0x%x DID=0x%x\n", vid, did);
+    if (vid == 0xFFFFU)
+        return false;
+
+    // 9. Assign 64-bit BAR0 = 0xC0000000 and enable Memory Space + Bus Master
+    pci_cfg_write32(VL805_BUS, VL805_DEV, VL805_FN, 0x10, VL805_BAR0_PCI_ADDR);
+    pci_cfg_write32(VL805_BUS, VL805_DEV, VL805_FN, 0x14, 0);
+    u32 cmd = pci_cfg_read32(VL805_BUS, VL805_DEV, VL805_FN, 0x04);
+    pci_cfg_write32(VL805_BUS, VL805_DEV, VL805_FN, 0x04, cmd | 0x06U);
+
+    // 10. Notify VideoCore GPU via Mailbox 0x00030058 ONLY on real VIA VL805 (0x1106)
+    if (vid == 0x1106U)
+    {
+        if (!mbox_notify_xhci_reset(VL805_BDF_ADDR))
+            kprintf("pcie: mbox notify xhci reset returned false\n");
+        delay_ms(100);
+    }
+
+    // Verify xHCI Capability Registers are readable at VL805_MMIO_KVA
+    u32 cap0 = device_get_u32(VL805_MMIO_KVA + 0x00);
+    kprintf("pcie: BAR0=0x%x | xHCI CAPLENGTH=0x%x HCIVERSION=0x%x\n",
+            pci_cfg_read32(VL805_BUS, VL805_DEV, VL805_FN, 0x10),
+            cap0 & 0xFFU, (cap0 >> 16) & 0xFFFFU);
+
+    return (cap0 != 0xFFFFFFFFU && cap0 != 0);
+}

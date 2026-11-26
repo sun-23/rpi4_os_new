@@ -2,6 +2,7 @@
 #include "gic.h"
 #include "aarch64.h"
 #include "proc.h"
+#include "xhci.h"
 
 static uint64_t timer_interval = 0;
 
@@ -78,6 +79,10 @@ void handle_irq_c(void)
         // Future Lab 2 hook: tick() / yield()
         if (myproc() != NULL)
         {
+            if (cpuid() == 0)
+            {
+                xhci_poll();
+            }
             yield();
         }
     }

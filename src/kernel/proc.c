@@ -177,6 +177,13 @@ void scheduler(void)
                     arch_set_ttbr0(V2P((u64)kernel_pt_low));
                 }
 
+                if (p->context.sp < P2V(0x80000ULL) || p->context.sp >= P2V(PHYSTOP))
+                {
+                    kprintf("BAD SP on pid=%d (%s): context.sp=0x%llx kstack=0x%llx\n",
+                            p->pid, p->name, p->context.sp, p->kstack);
+                    PANIC();
+                }
+                
                 swtch(c->scheduler, &p->context);
 
                 // Back in scheduler: restore empty kernel TTBR0

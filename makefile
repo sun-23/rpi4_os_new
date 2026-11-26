@@ -41,7 +41,7 @@ KERN_OBJS := $(patsubst $(KERN_DIR)/%.S,$(BUILD_DIR)/kernel/%.o,$(KERN_ASM)) \
 USR_SRCS := $(wildcard $(USR_DIR)/*.c)
 USR_BINS := $(patsubst $(USR_DIR)/%.c,$(BUILD_DIR)/usr/%,$(USR_SRCS))
 
-USR_PROGS := init sh ls cat fbdemo
+USR_PROGS := init sh ls cat fbdemo testmouse
 USR_ELFS  := $(addprefix $(BUILD_DIR)/usr/,$(addsuffix .elf,$(USR_PROGS)))
 
 TARGET_ELF := $(BUILD_DIR)/kernel8.elf
@@ -97,6 +97,9 @@ run: $(TARGET_IMG) $(SD_IMG)
 		-kernel $(TARGET_IMG) \
 		-dtb bcm2711-rpi-4-b.dtb \
   		-drive file=$(SD_IMG),if=sd,format=raw \
+		-device qemu-xhci,bus=pcie.1,id=xhci,msi=off,msix=off \
+		-device usb-kbd,bus=xhci.0 \
+		-device usb-mouse,bus=xhci.0 \
 		-display cocoa \
 		-serial stdio
 
@@ -106,6 +109,9 @@ run-gdb: $(TARGET_ELF) $(TARGET_IMG)
 		-kernel $(TARGET_IMG) \
 		-drive file=$(SD_IMG),if=sd,format=raw \
 		-dtb bcm2711-rpi-4-b.dtb \
+		-device qemu-xhci,bus=pcie.1,id=xhci,msi=off,msix=off \
+		-device usb-kbd,bus=xhci.0 \
+		-device usb-mouse,bus=xhci.0 \
 		-display cocoa \
 		-serial stdio -S -s
 

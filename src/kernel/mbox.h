@@ -16,3 +16,6 @@
 #define TAG_LAST 0x00000000
 
 bool mbox_call(u32 *buf, u8 channel);
+
+#define TAG_NOTIFY_XHCI_RESET 0x00030058U
+bool mbox_notify_xhci_reset(u32 bdf_addr);

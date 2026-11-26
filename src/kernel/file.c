@@ -4,6 +4,8 @@
 #include "proc.h"
 #include "uart.h"
 #include "vm.h"
+#include "xhci.h"
+#include "usbhid.h"
 
 extern void pipe_close(Pipe *pi, bool writable);
 extern isize pipe_read(Pipe *pi, u64 uva, u64 len);
@@ -122,12 +124,49 @@ isize file_read(File *f, u64 uva, u64 len)
         if (!pa)
             return -1;
 
-        while (device_get_u32(P2V(0xFE201018ULL)) & (1U << 4))
+        /* Unified Console Input (src/kernel/file.c in file_read for FD_CONSOLE):
+        Poll xhci_poll(), console_try_getc() (USB keyboard), and UART0_FR (0xFE201018) 
+        together so typing on either serial UART0 or a USB keyboard feeds sh.elf:*/
+        while (1)
         {
+            xhci_poll();
+            int usb_ch = console_try_getc();
+            if (usb_ch >= 0)
+            {
+                *(u8 *)P2V(pa) = (u8)usb_ch;
+                return 1;
+            }
+            if (!(device_get_u32(P2V(0xFE201018ULL)) & (1U << 4)))
+            {
+                *(u8 *)P2V(pa) = (u8)(device_get_u32(P2V(0xFE201000ULL)) & 0xFFU);
+                return 1;
+            }
+            if (f->nonblock)
+                return 0; // Return immediately when O_NONBLOCK is set!
             yield();
         }
-        *(u8 *)P2V(pa) = (u8)(device_get_u32(P2V(0xFE201000ULL)) & 0xFFU);
-        return 1;
+    }
+
+    if (f->type == FD_MOUSE0)
+    {
+        if (len < sizeof(MouseEvent))
+            return -1;
+
+        xhci_poll();
+
+        MouseEvent event;
+        if (!mouse_read_event(&event))
+            return 0; // No event available
+
+        const u8 *src = (const u8 *)&event;
+        for (usize i = 0; i < sizeof(MouseEvent); i++)
+        {
+            u64 pa = walkaddr(p->pagetable, uva + i);
+            if (!pa)
+                return -1;
+            *(u8 *)P2V(pa) = src[i];
+        }
+        return (isize)sizeof(MouseEvent);
     }
 
     if (f->type == FD_PIPE)

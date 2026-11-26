@@ -215,6 +215,28 @@ static bool path_is_fb0(const char *p)
     return true;
 }
 
+static bool path_is_mouse0(const char *p)
+{
+    const char *t = "/dev/mouse0";
+    for (int i = 0; t[i] || p[i]; i++)
+    {
+        if (t[i] != p[i])
+            return false;
+    }
+    return true;
+}
+
+static bool path_is_console(const char *p)
+{
+    const char *t = "/dev/console";
+    for (int i = 0; t[i] || p[i]; i++)
+    {
+        if (t[i] != p[i])
+            return false;
+    }
+    return true;
+}
+
 static i64 sys_openat(Trapframe *tf)
 {
     u64 path_uva = tf->regs[1];
@@ -239,6 +261,20 @@ static i64 sys_openat(Trapframe *tf)
         f->type = FD_FB0;
         f->readable = true;
         f->writable = true;
+    }
+    else if (path_is_mouse0(path))
+    {
+        f->type = FD_MOUSE0;
+        f->readable = true;
+        f->writable = false;
+    }
+    else if (path_is_console(path))
+    {
+        int flags = (int)tf->regs[2];
+        f->type = FD_CONSOLE;
+        f->readable = true;
+        f->writable = true;
+        f->nonblock = (flags & O_NONBLOCK) != 0;
     }
     else if ((path[0] == '/' || path[0] == '.') && path[1] == '\0')
     {
