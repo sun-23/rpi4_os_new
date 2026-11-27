@@ -17,3 +17,6 @@ usize kfree_pages_count(void);
 
 void *kalloc_contiguous(usize npages);
 void *kalloc_dma(usize npages);
+
+void kref_inc(u64 pa);
+u16 kref_get(u64 pa);

@@ -6,6 +6,7 @@
 #include "vm.h"
 #include "xhci.h"
 #include "usbhid.h"
+#include "fat32.h"
 
 extern void pipe_close(Pipe *pi, bool writable);
 extern isize pipe_read(Pipe *pi, u64 uva, u64 len);
@@ -120,7 +121,7 @@ isize file_read(File *f, u64 uva, u64 len)
     {
         if (len == 0)
             return 0;
-        u64 pa = walkaddr(p->pagetable, uva);
+        u64 pa = walkaddr_write(p->pagetable, uva);
         if (!pa)
             return -1;
 
@@ -161,7 +162,7 @@ isize file_read(File *f, u64 uva, u64 len)
         const u8 *src = (const u8 *)&event;
         for (usize i = 0; i < sizeof(MouseEvent); i++)
         {
-            u64 pa = walkaddr(p->pagetable, uva + i);
+            u64 pa = walkaddr_write(p->pagetable, uva + i);
             if (!pa)
                 return -1;
             *(u8 *)P2V(pa) = src[i];
@@ -191,7 +192,7 @@ isize file_read(File *f, u64 uva, u64 len)
                 break;
             for (isize k = 0; k < r; k++)
             {
-                u64 pa = walkaddr(p->pagetable, uva + done + (u64)k);
+                u64 pa = walkaddr_write(p->pagetable, uva + done + (u64)k);
                 if (!pa)
                 {
                     kfree(kbuf);
@@ -232,6 +233,41 @@ isize file_write(File *f, u64 uva, u64 len)
     if (f->type == FD_PIPE)
     {
         return pipe_write(f->pipe, uva, len);
+    }
+
+    if (f->type == FD_FAT32)
+    {
+        if (!f->writable)
+            return -1;
+
+        Proc *p = myproc();
+        u8 kbuf[512];
+        usize total = 0;
+
+        while (total < len)
+        {
+            usize chunk = len - total;
+            if (chunk > sizeof(kbuf))
+                chunk = sizeof(kbuf);
+
+            for (usize i = 0; i < chunk; i++)
+            {
+                u64 pa = walkaddr(p->pagetable, uva + total + i);
+                if (!pa)
+                    return total > 0 ? (isize)total : -1;
+                kbuf[i] = *(u8 *)P2V(pa);
+            }
+
+            isize n = fat32_write(&f->fat, kbuf, f->off, (u32)chunk);
+            if (n <= 0)
+                return total > 0 ? (isize)total : -1;
+
+            f->off += (u32)n;
+            total += (usize)n;
+            if ((usize)n < chunk)
+                break;
+        }
+        return (isize)total;
     }
 
     return -1;

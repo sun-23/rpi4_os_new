@@ -12,10 +12,29 @@ typedef unsigned long long usize;
 #define O_WRONLY 0x001
 #define O_RDWR 0x002
 #define O_NONBLOCK 0x800
+#define O_CREAT 0x040
+#define O_TRUNC 0x200
 
 #define PROT_READ 0x1
 #define PROT_WRITE 0x2
 #define MAP_SHARED 0x01
+
+#define SYS_dup3 24
+#define SYS_openat 56
+#define SYS_close 57
+#define SYS_pipe2 59
+#define SYS_getdents64 61
+#define SYS_read 63
+#define SYS_write 64
+#define SYS_exit 93
+#define SYS_getpid 172
+#define SYS_brk 214
+#define SYS_fork 220
+#define SYS_execve 221
+#define SYS_mmap 222
+#define SYS_wait4 260
+#define SYS_sysinfo 400
+#define SYS_fb_info 401
 
 typedef struct
 {
@@ -64,6 +83,7 @@ void exit(int status) __attribute__((noreturn));
 int getpid(void);
 int getdents(int fd, DirEntry *buf, int max);
 int sysinfo(SysInfo *info);
+void *sbrk(int incr);
 
 usize strlen(const char *s);
 int strcmp(const char *s1, const char *s2);

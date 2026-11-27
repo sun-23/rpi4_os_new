@@ -5,6 +5,9 @@
 
 extern char __stack_top[];
 
+#define MAX_PHYS_PAGES (PHYSTOP / PGSIZE)
+static u16 page_ref[MAX_PHYS_PAGES];
+
 struct run
 {
     struct run *next;
@@ -22,6 +25,25 @@ static void memset_zero(void *dst, usize n)
     u64 *p = (u64 *)dst;
     for (usize i = 0; i < n / 8; i++)
         p[i] = 0;
+}
+
+void kref_inc(u64 pa)
+{
+    if (pa >= PHYSTOP)
+        return;
+    acquire(&kmem.lock);
+    page_ref[pa >> PGSHIFT]++;
+    release(&kmem.lock);
+}
+
+u16 kref_get(u64 pa)
+{
+    if (pa >= PHYSTOP)
+        return 0;
+    acquire(&kmem.lock);
+    u16 ref = page_ref[pa >> PGSHIFT];
+    release(&kmem.lock);
+    return ref;
 }
 
 void *kalloc_contiguous(usize npages)
@@ -54,6 +76,8 @@ void *kalloc_contiguous(usize npages)
             // Unlink the entire contiguous run [curr .. scan]
             *prev = scan->next;
             kmem.free_pages -= npages;
+            for (usize k = 0; k < npages; k++)
+                page_ref[(V2P((u64)scan) >> PGSHIFT) + k] = 1;
             release(&kmem.lock);
 
             // Lowest physical address in the descending run is `scan`
@@ -85,6 +109,19 @@ void kfree(void *pa)
     if ((addr % PGSIZE) != 0 || addr < PGROUNDUP((u64)__stack_top) || addr >= P2V(PHYSTOP))
         PANIC();
 
+    u64 phys = V2P(addr);
+    usize idx = phys >> PGSHIFT;
+
+    acquire(&kmem.lock);
+    if (page_ref[idx] > 1)
+    {
+        page_ref[idx]--;
+        release(&kmem.lock);
+        return;
+    }
+    page_ref[idx] = 0;
+    release(&kmem.lock);
+
     // Poison freed page to catch use-after-free bugs early
     u64 *p = (u64 *)addr;
     for (usize i = 0; i < PGSIZE / 8; i++)
@@ -104,11 +141,14 @@ void kinit(void)
     initlock(&kmem.lock, "kmem");
     kmem.freelist = NULL;
     kmem.free_pages = 0;
+    for (usize i = 0; i < MAX_PHYS_PAGES; i++)
+        page_ref[i] = 0;
 
     u64 start = PGROUNDUP((u64)__stack_top);
     u64 end = P2V(PHYSTOP);
     for (u64 p = start; p + PGSIZE <= end; p += PGSIZE)
     {
+        page_ref[V2P(p) >> PGSHIFT] = 1;
         kfree((void *)p);
     }
 
@@ -125,6 +165,7 @@ void *kalloc(void)
     {
         kmem.freelist = r->next;
         kmem.free_pages--;
+        page_ref[V2P((u64)r) >> PGSHIFT] = 1;
     }
     release(&kmem.lock);
 

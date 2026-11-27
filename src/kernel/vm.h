@@ -54,7 +54,12 @@
 
 #define PTE_ADDR_MASK 0x0000FFFFFFFFF000ULL
 
+#define PTE_COW (1ULL << 55) // Software-defined Copy-on-Write marker
+
 typedef u64 *pagetable_t;
+
+int uvm_cow_fault(pagetable_t pt, u64 va);
+u64 walkaddr_write(pagetable_t pt, u64 va);
 
 void kvm_init(void);
 void kvm_init_hart(void);

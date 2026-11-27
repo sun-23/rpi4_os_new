@@ -1,6 +1,17 @@
 #include "ulib.h"
 #include <stdarg.h>
 
+static inline i64 syscall1(u64 num, u64 a0)
+{
+    register u64 x8 asm("x8") = num;
+    register u64 x0 asm("x0") = a0;
+    asm volatile("svc #0"
+                 : "+r"(x0)
+                 : "r"(x8)
+                 : "memory");
+    return (i64)x0;
+}
+
 static inline i64 syscall3(u64 num, u64 a0, u64 a1, u64 a2)
 {
     register u64 x8 asm("x8") = num;
@@ -60,6 +71,20 @@ void exit(int status)
     while (1)
     {
     }
+}
+
+void *sbrk(int incr)
+{
+    i64 cur = syscall1(SYS_brk, 0);
+    if (cur < 0)
+        return (void *)-1;
+    if (incr == 0)
+        return (void *)cur;
+
+    i64 next = syscall1(SYS_brk, (u64)(cur + incr));
+    if (next < 0)
+        return (void *)-1;
+    return (void *)cur;
 }
 
 usize strlen(const char *s)

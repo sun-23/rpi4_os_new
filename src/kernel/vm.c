@@ -199,3 +199,59 @@ void uvm_free(pagetable_t pt, u64 sz)
     if (pt)
         freewalk(pt, 0);
 }
+
+int uvm_cow_fault(pagetable_t pt, u64 va)
+{
+    if (va >= KERNBASE)
+        return -1;
+
+    u64 *pte = walk(pt, va, false);
+    if (!pte || !(*pte & PTE_VALID) || !(*pte & PTE_COW))
+        return -1;
+
+    u64 pa = *pte & PTE_ADDR_MASK;
+    if (pa >= PHYSTOP)
+        return -1;
+
+    // Strip PTE_COW and restore EL0 Read-Write (PTE_AP_RW_ALL = 0b01 << 6)
+    u64 perm = (*pte & ~PTE_ADDR_MASK & ~PTE_COW & ~(3ULL << 6)) | PTE_AP_RW_ALL;
+
+    if (kref_get(pa) == 1)
+    {
+        *pte = pa | perm;
+        arch_tlbi_vmalle1is();
+        return 0;
+    }
+
+    void *mem = kalloc();
+    if (!mem)
+        return -1;
+
+    u64 *src = (u64 *)P2V(pa);
+    u64 *dst = (u64 *)mem;
+    for (usize i = 0; i < PGSIZE / 8; i++)
+        dst[i] = src[i];
+
+    if (!(*pte & PTE_UXN))
+        arch_sync_icache(mem, PGSIZE);
+
+    *pte = (V2P((u64)mem) & PTE_ADDR_MASK) | perm;
+    arch_tlbi_vmalle1is();
+    kfree((void *)P2V(pa));
+    return 0;
+}
+
+u64 walkaddr_write(pagetable_t pt, u64 va)
+{
+    u64 *pte = walk(pt, va, false);
+    if (!pte || !(*pte & PTE_VALID))
+        return 0;
+
+    if (*pte & PTE_COW)
+    {
+        if (uvm_cow_fault(pt, va) < 0)
+            return 0;
+        pte = walk(pt, va, false);
+    }
+    return (*pte & PTE_ADDR_MASK) | (va & 0xFFFULL);
+}

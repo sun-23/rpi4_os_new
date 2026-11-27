@@ -129,7 +129,7 @@ isize pipe_read(Pipe *pi, u64 uva, u64 len)
 
     while (i < len && pi->nread < pi->nwrite)
     {
-        u64 pa = walkaddr(p->pagetable, uva + i);
+        u64 pa = walkaddr_write(p->pagetable, uva + i);
         if (!pa)
         {
             release(&pi->lock);

@@ -183,7 +183,7 @@ void scheduler(void)
                             p->pid, p->name, p->context.sp, p->kstack);
                     PANIC();
                 }
-                
+
                 swtch(c->scheduler, &p->context);
 
                 // Back in scheduler: restore empty kernel TTBR0
@@ -286,26 +286,22 @@ static int uvm_copy_tree(pagetable_t src, pagetable_t dst, int level, u64 va_pre
         }
         else if (level == 3)
         {
-            /* skip duplicating device/framebuffer pages (if (pa >= PHYSTOP) continue;)
-            if a process with an active framebuffer mapping calls fork(). */
             if (pa >= PHYSTOP)
                 continue;
 
-            void *mem = kalloc();
-            if (!mem)
-                return -1;
-            u64 *s = (u64 *)P2V(pa);
-            u64 *d = (u64 *)mem;
-            for (usize w = 0; w < PGSIZE / 8; w++)
-                d[w] = s[w];
-
+            // If writable (PTE_AP_RW_ALL = 0b01 << 6), downgrade both parent and child
+            // to Read-Only (PTE_AP_RO_ALL = 0b11 << 6) and tag with PTE_COW
             u64 perm = pte & ~PTE_ADDR_MASK;
-            if (mappages(dst, va, PGSIZE, V2P((u64)mem), perm) < 0)
+            if ((perm & (3ULL << 6)) == PTE_AP_RW_ALL)
             {
-                kfree(mem);
-                return -1;
+                perm = (perm & ~(3ULL << 6)) | PTE_AP_RO_ALL | PTE_COW;
+                src[i] = pa | perm;
             }
-            arch_sync_icache(mem, PGSIZE);
+
+            if (mappages(dst, va, PGSIZE, pa, perm) < 0)
+                return -1;
+
+            kref_inc(pa);
         }
     }
     return 0;
@@ -328,6 +324,9 @@ int kfork(void)
         release(&np->lock);
         return -1;
     }
+
+    // flush the parent's TLB so read-only CoW permissions take effect immediately
+    arch_tlbi_vmalle1is();
 
     np->sz = p->sz;
     *np->tf = *p->tf;

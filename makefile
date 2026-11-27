@@ -41,7 +41,7 @@ KERN_OBJS := $(patsubst $(KERN_DIR)/%.S,$(BUILD_DIR)/kernel/%.o,$(KERN_ASM)) \
 USR_SRCS := $(wildcard $(USR_DIR)/*.c)
 USR_BINS := $(patsubst $(USR_DIR)/%.c,$(BUILD_DIR)/usr/%,$(USR_SRCS))
 
-USR_PROGS := init sh ls cat fbdemo testmouse
+USR_PROGS := init sh ls cat fbdemo testmouse testcow testfat
 USR_ELFS  := $(addprefix $(BUILD_DIR)/usr/,$(addsuffix .elf,$(USR_PROGS)))
 
 TARGET_ELF := $(BUILD_DIR)/kernel8.elf
@@ -91,8 +91,12 @@ $(SD_IMG): $(USR_ELFS) tools/mkfs_fat32.py
 disasm: $(TARGET_ELF)
 	$(OBJDUMP) -d -S $< > $(TARGET_ASM)
 
-# Emulate Raspberry Pi 4B in QEMU (requires QEMU 9.0+ for raspi4b machine)
-run: $(TARGET_IMG) $(SD_IMG)
+sd: $(SD_IMG)
+
+# Emulate Raspberry Pi 4B in QEMU (requires QEMU 11.0+ for raspi4b machine xhci support)
+# Run make run, execute testfat inside sh, quit QEMU, and then launch QEMU again without rebuilding sd.img
+run: $(TARGET_IMG)
+	@test -f $(SD_IMG) || $(MAKE) sd
 	$(QEMU) -M raspi4b -cpu cortex-a72 -m 2G -smp 4 \
 		-kernel $(TARGET_IMG) \
 		-dtb bcm2711-rpi-4-b.dtb \

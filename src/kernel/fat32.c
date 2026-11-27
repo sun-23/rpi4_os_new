@@ -61,6 +61,9 @@ static struct
     u32 bytes_per_cluster;
 } fs;
 
+static u8 num_fats = 2;
+static u32 total_clusters = 0;
+
 static u32 cluster_to_lba(u32 cluster)
 {
     return fs.data_lba + (cluster - 2) * fs.sectors_per_cluster;
@@ -162,9 +165,226 @@ bool fat32_init(void)
     fs.bytes_per_cluster = fs.sectors_per_cluster * SECTOR_SIZE;
     fs.mounted = true;
 
+    num_fats = bpb->num_fats;
+    total_clusters = (fs.data_lba - fs.fat_lba) / num_fats / 4;
+
     kprintf("fat32: mounted (part_lba=%u, spc=%u, root_clus=%u)\n",
             fs.part_lba, fs.sectors_per_cluster, fs.root_cluster);
     return true;
+}
+
+static bool write_fat_entry(u32 cluster, u32 value)
+{
+    u8 sec[SECTOR_SIZE];
+    u32 fat_offset = cluster * 4;
+    u32 sec_idx = fat_offset / SECTOR_SIZE;
+    u32 ent_off = fat_offset % SECTOR_SIZE;
+
+    for (u32 f = 0; f < num_fats; f++)
+    {
+        u32 fat_sec = fs.fat_lba + f * ((fs.data_lba - fs.fat_lba) / num_fats) + sec_idx;
+        if (!emmc_read_blocks(fat_sec, 1, sec))
+            return false;
+        u32 old = *(u32 *)(sec + ent_off);
+        *(u32 *)(sec + ent_off) = (old & 0xF0000000U) | (value & 0x0FFFFFFFU);
+        if (!emmc_write_blocks(fat_sec, 1, sec))
+            return false;
+    }
+    return true;
+}
+
+static void free_cluster_chain(u32 start_clus)
+{
+    u32 clus = start_clus;
+    while (clus >= 2 && clus < 0x0FFFFFF8U)
+    {
+        u32 nxt = next_cluster(clus);
+        write_fat_entry(clus, 0x00000000U);
+        clus = nxt;
+    }
+}
+
+static u32 alloc_cluster(u32 prev_clus)
+{
+    u8 sec[SECTOR_SIZE];
+    u32 fat_sectors = (fs.data_lba - fs.fat_lba) / num_fats;
+    u32 max_clus = (fat_sectors * SECTOR_SIZE) / 4;
+
+    for (u32 c = 2; c < max_clus; c++)
+    {
+        if (next_cluster(c) == 0)
+        {
+            if (!write_fat_entry(c, 0x0FFFFFFFU))
+                return 0;
+
+            for (usize b = 0; b < SECTOR_SIZE; b++)
+                sec[b] = 0;
+            u32 lba = cluster_to_lba(c);
+            for (u32 s = 0; s < fs.sectors_per_cluster; s++)
+                emmc_write_blocks(lba + s, 1, sec);
+
+            if (prev_clus >= 2 && prev_clus < 0x0FFFFFF8U)
+                write_fat_entry(prev_clus, c);
+            return c;
+        }
+    }
+    return 0;
+}
+
+static bool sync_dir_entry(const FatFile *file)
+{
+    u8 sec[SECTOR_SIZE];
+    if (!emmc_read_blocks(file->dir_sector, 1, sec))
+        return false;
+    FatDirEntry *ent = (FatDirEntry *)(sec + file->dir_offset);
+    ent->fst_clus_hi = (u16)((file->first_cluster >> 16) & 0xFFFFU);
+    ent->fst_clus_lo = (u16)(file->first_cluster & 0xFFFFU);
+    ent->file_size = file->size;
+    return emmc_write_blocks(file->dir_sector, 1, sec);
+}
+
+bool fat32_create(const char *path, bool truncate, FatFile *out)
+{
+    if (!fs.mounted || !out)
+        return false;
+
+    if (fat32_open(path, out))
+    {
+        if (truncate && out->first_cluster >= 2)
+        {
+            free_cluster_chain(out->first_cluster);
+            out->first_cluster = 0;
+            out->size = 0;
+            sync_dir_entry(out);
+        }
+        return true;
+    }
+
+    char target[11];
+    to_83_name(path, target);
+
+    u8 sec[SECTOR_SIZE];
+    u32 clus = fs.root_cluster;
+
+    while (clus >= 2 && clus < 0x0FFFFFF8U)
+    {
+        u32 lba = cluster_to_lba(clus);
+        for (u32 s = 0; s < fs.sectors_per_cluster; s++)
+        {
+            if (!emmc_read_blocks(lba + s, 1, sec))
+                return false;
+            FatDirEntry *ent = (FatDirEntry *)sec;
+            for (u32 i = 0; i < SECTOR_SIZE / sizeof(FatDirEntry); i++)
+            {
+                if (ent[i].name[0] == 0x00 || ent[i].name[0] == 0xE5)
+                {
+                    u8 *raw = (u8 *)&ent[i];
+                    for (usize b = 0; b < sizeof(FatDirEntry); b++)
+                        raw[b] = 0;
+                    for (int k = 0; k < 11; k++)
+                        ent[i].name[k] = (u8)target[k];
+                    ent[i].attr = 0x20; // Archive
+
+                    if (!emmc_write_blocks(lba + s, 1, sec))
+                        return false;
+
+                    out->valid = true;
+                    out->first_cluster = 0;
+                    out->size = 0;
+                    out->attr = 0x20;
+                    out->dir_sector = lba + s;
+                    out->dir_offset = i * sizeof(FatDirEntry);
+                    return true;
+                }
+            }
+        }
+        u32 nxt = next_cluster(clus);
+        if (nxt >= 0x0FFFFFF8U)
+            nxt = alloc_cluster(clus);
+        clus = nxt;
+    }
+    return false;
+}
+
+isize fat32_write(FatFile *file, const void *src, u32 offset, u32 len)
+{
+    if (!fs.mounted || !file || !file->valid)
+        return -1;
+    if (len == 0)
+        return 0;
+
+    if (file->first_cluster < 2)
+    {
+        u32 first = alloc_cluster(0);
+        if (!first)
+            return -1;
+        file->first_cluster = first;
+    }
+
+    const u8 *in = (const u8 *)src;
+    u32 clus = file->first_cluster;
+    u32 target_clus_idx = offset / fs.bytes_per_cluster;
+    u32 clus_off = offset % fs.bytes_per_cluster;
+
+    for (u32 i = 0; i < target_clus_idx; i++)
+    {
+        u32 nxt = next_cluster(clus);
+        if (nxt < 2 || nxt >= 0x0FFFFFF8U)
+        {
+            nxt = alloc_cluster(clus);
+            if (!nxt)
+                return -1;
+        }
+        clus = nxt;
+    }
+
+    u8 sec[SECTOR_SIZE];
+    u32 written = 0;
+
+    while (written < len)
+    {
+        u32 lba = cluster_to_lba(clus);
+        u32 start_sec = clus_off / SECTOR_SIZE;
+        u32 sec_off = clus_off % SECTOR_SIZE;
+
+        for (u32 s = start_sec; s < fs.sectors_per_cluster && written < len; s++)
+        {
+            u32 chunk = SECTOR_SIZE - sec_off;
+            if (chunk > len - written)
+                chunk = len - written;
+
+            if (sec_off != 0 || chunk != SECTOR_SIZE)
+            {
+                if (!emmc_read_blocks(lba + s, 1, sec))
+                    return -1;
+            }
+            for (u32 b = 0; b < chunk; b++)
+                sec[sec_off + b] = in[written + b];
+            if (!emmc_write_blocks(lba + s, 1, sec))
+                return -1;
+
+            written += chunk;
+            sec_off = 0;
+        }
+
+        clus_off = 0;
+        if (written < len)
+        {
+            u32 nxt = next_cluster(clus);
+            if (nxt < 2 || nxt >= 0x0FFFFFF8U)
+            {
+                nxt = alloc_cluster(clus);
+                if (!nxt)
+                    break;
+            }
+            clus = nxt;
+        }
+    }
+
+    if (offset + written > file->size)
+        file->size = offset + written;
+    sync_dir_entry(file);
+    return (isize)written;
 }
 
 void fat32_list_root(void)
@@ -232,6 +452,8 @@ bool fat32_open(const char *path, FatFile *out)
                     out->first_cluster = ((u32)ent[i].fst_clus_hi << 16) | ent[i].fst_clus_lo;
                     out->size = ent[i].file_size;
                     out->attr = ent[i].attr;
+                    out->dir_sector = lba + s;
+                    out->dir_offset = i * sizeof(FatDirEntry);
                     return true;
                 }
             }

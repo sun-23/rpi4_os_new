@@ -47,7 +47,7 @@ static int copyout_bytes(pagetable_t pt, u64 uva, const void *src, usize len)
     const u8 *s = (const u8 *)src;
     for (usize i = 0; i < len; i++)
     {
-        u64 pa = walkaddr(pt, uva + i);
+        u64 pa = walkaddr_write(pt, uva + i);
         if (!pa)
             return -1;
         *(u8 *)P2V(pa) = s[i];
@@ -282,16 +282,44 @@ static i64 sys_openat(Trapframe *tf)
         f->readable = true;
         f->is_dir = true;
     }
-    else
+    else 
     {
-        if (!fat32_open(path, &f->fat))
+        int flags = (int)tf->regs[2];
+        bool want_write = (flags & (O_WRONLY | O_RDWR)) != 0;
+        if (flags & O_CREAT)
         {
-            file_close(f);
-            return -1;
+            if (!fat32_create(path, (flags & O_TRUNC) != 0, &f->fat))
+            {
+                file_close(f);
+                return -1;
+            }
+        }
+        else
+        {
+            if (!fat32_open(path, &f->fat))
+            {
+                file_close(f);
+                return -1;
+            }
+            if (want_write && (flags & O_TRUNC) && f->fat.first_cluster >= 2)
+            {
+                fat32_create(path, true, &f->fat);
+            }
         }
         f->type = FD_FAT32;
-        f->readable = true;
+        f->readable = (flags & O_WRONLY) == 0;
+        f->writable = want_write;
     }
+    // else
+    // {
+    //     if (!fat32_open(path, &f->fat))
+    //     {
+    //         file_close(f);
+    //         return -1;
+    //     }
+    //     f->type = FD_FAT32;
+    //     f->readable = true;
+    // }
 
     int fd = fd_alloc(f);
     if (fd < 0)
@@ -419,6 +447,17 @@ void handle_sync_c(Trapframe *tf)
 {
     u64 esr = arch_get_esr();
     u32 ec = (u32)((esr >> 26) & 0x3F);
+
+    /// EC == 0x24: Data abort from a load or store instruction (from EL0)
+    if (ec == 0x24)
+    {
+        u64 far = arch_get_far();
+        bool is_write = ((esr >> 6) & 1) != 0;
+        if (is_write && uvm_cow_fault(myproc()->pagetable, far) == 0)
+        {
+            return;
+        }
+    }
 
     // EC == 0x15: SVC instruction execution in AArch64 (from EL0)
     if (ec == 0x15)
