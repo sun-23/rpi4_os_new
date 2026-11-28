@@ -1,6 +1,36 @@
 #include <stdint.h>
 #include "aarch64.h"
 #include "uart.h"
+#include "usbhid.h"
+#include "vm.h"
+
+#define UART0_BASE P2V(0xFE201000ULL)
+#define UART0_DR (UART0_BASE + 0x00UL)
+#define UART0_FR (UART0_BASE + 0x18UL)
+#define UART0_IMSC (UART0_BASE + 0x38UL)
+#define UART0_ICR (UART0_BASE + 0x44UL)
+
+#define UART_FR_RXFE (1U << 4)
+#define UART_IMSC_RXIM (1U << 4)
+#define UART_IMSC_RTIM (1U << 6)
+
+void uart_enable_rx_irq(void)
+{
+    // Clear any pending interrupts and unmask RX + Receive Timeout interrupts
+    device_put_u32(UART0_ICR, 0x7FFU);
+    u32 imsc = device_get_u32(UART0_IMSC);
+    device_put_u32(UART0_IMSC, imsc | UART_IMSC_RXIM | UART_IMSC_RTIM);
+}
+
+void uart_handle_irq(void)
+{
+    while (!(device_get_u32(UART0_FR) & UART_FR_RXFE))
+    {
+        char c = (char)(device_get_u32(UART0_DR) & 0xFFU);
+        console_push_char(c);
+    }
+    device_put_u32(UART0_ICR, UART_IMSC_RXIM | UART_IMSC_RTIM);
+}
 
 void uart_init(void) {
     arch_dsb_sy();

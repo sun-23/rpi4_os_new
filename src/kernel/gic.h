@@ -24,9 +24,10 @@
 #define GICC_IAR (GICC_BASE + 0x00C)
 #define GICC_EOIR (GICC_BASE + 0x010)
 
+#define IRQ_UART0 153U // SPI 121 (32 + 121): BCM2711 PL011 UART0
 #define IRQ_TIMER_PPI 30
-#define IRQ_PCIE_INTA 175U
-#define IRQ_PCIE_MSI 180U
+#define IRQ_PCIE_INTA 175U // SPI 143 (32 + 143): QEMU raspi4b legacy PCIe INTA
+#define IRQ_PCIE_MSI 180U  // SPI 148 (32 + 148): BCM2711 PCIe MSI controller
 
 void gic_enable_irq(u32 irq, u8 cpu_mask);
 void gic_init_distributor(void);

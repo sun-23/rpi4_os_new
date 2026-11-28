@@ -126,32 +126,43 @@ isize file_read(File *f, u64 uva, u64 len)
         if (!pa)
             return -1;
 
-        /* Unified Console Input (src/kernel/file.c in file_read for FD_CONSOLE):
-        Poll xhci_poll(), console_try_getc() (USB keyboard), and UART0_FR (0xFE201018) 
-        together so typing on either serial UART0 or a USB keyboard feeds sh.elf:*/
-        while (1)
-        {
-            xhci_poll();
-            int usb_ch = console_try_getc();
-            if (usb_ch >= 0)
-            {
-                *(u8 *)P2V(pa) = (u8)usb_ch;
-                return 1;
-            }
-            if (!(device_get_u32(P2V(0xFE201018ULL)) & (1U << 4)))
-            {
-                *(u8 *)P2V(pa) = (u8)(device_get_u32(P2V(0xFE201000ULL)) & 0xFFU);
-                return 1;
-            }
-            if (f->nonblock)
-                return 0; // Return immediately when O_NONBLOCK is set!
-            yield();
-        }
+        // /* Unified Console Input (src/kernel/file.c in file_read for FD_CONSOLE):
+        // Poll xhci_poll(), console_try_getc() (USB keyboard), and UART0_FR (0xFE201018) 
+        // together so typing on either serial UART0 or a USB keyboard feeds sh.elf:*/
+        // while (1)
+        // {
+        //     xhci_poll();
+        //     int usb_ch = console_try_getc();
+        //     if (usb_ch >= 0)
+        //     {
+        //         *(u8 *)P2V(pa) = (u8)usb_ch;
+        //         return 1;
+        //     }
+        //     if (!(device_get_u32(P2V(0xFE201018ULL)) & (1U << 4)))
+        //     {
+        //         *(u8 *)P2V(pa) = (u8)(device_get_u32(P2V(0xFE201000ULL)) & 0xFFU);
+        //         return 1;
+        //     }
+        //     if (f->nonblock)
+        //         return 0; // Return immediately when O_NONBLOCK is set!
+        //     yield();
+        // }
+
+        int ch = console_getc_blocking(f->nonblock);
+        if (ch < 0)
+            return 0;
+
+        *(u8 *)P2V(pa) = (u8)ch;
+        return 1;
     }
 
     if (f->type == FD_MOUSE0)
     {
-        xhci_poll();
+        // xhci_poll(); 
+        /*You can also remove the redundant xhci_poll(); 
+        line at the top of if (f->type == FD_MOUSE0) in file.c 
+        so VFS reads never touch xHCI MMIO registers directly*/
+
         MouseEvent ev;
         if (!mouse_read_event(&ev, f->nonblock))
             return 0;

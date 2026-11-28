@@ -115,6 +115,7 @@ void kmain(void)
     smp_init();
 
     usbhid_init();
+    uart_enable_rx_irq(); // Call uart_enable_rx_irq() during kernel startup right after gic_init_distributor() and usbhid_init()
     if (pcie_init())
     {
         xhci_init();

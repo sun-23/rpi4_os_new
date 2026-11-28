@@ -5,6 +5,7 @@
 #include "proc.h"
 #include "xhci.h"
 #include "printf.h"
+#include "uart.h"
 
 static uint64_t timer_interval = 0;
 
@@ -36,6 +37,7 @@ void gic_init_distributor(void)
         GICD_ITARGETSR[i] = 0x01; // Default route SPIs to Core 0
     }
 
+    gic_enable_irq(IRQ_UART0, 0x01);     // Route PL011 UART0 RX/RT IRQ (SPI 121) to Core 0
     gic_enable_irq(IRQ_PCIE_INTA, 0x01); // Route PCIe legacy INTA (SPI 143, QEMU) to Core 0
     gic_enable_irq(IRQ_PCIE_MSI, 0x01);  // Route BCM2711 PCIe MSI (SPI 148, real Pi 4B) to Core 0
     device_put_u32(GICD_CTLR, 1);        // Enable Group 0 forwarding
@@ -73,6 +75,11 @@ void handle_irq_c(void)
 {
     u32 iar = device_get_u32(GICC_IAR);
     u32 irq = iar & 0x3FF;
+
+    if (irq == IRQ_UART0)
+    {
+        uart_handle_irq();
+    }
 
     if (irq == IRQ_PCIE_MSI || irq == IRQ_PCIE_INTA)
     {
