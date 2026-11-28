@@ -264,9 +264,11 @@ static i64 sys_openat(Trapframe *tf)
     }
     else if (path_is_mouse0(path))
     {
+        int flags = (int)tf->regs[2];
         f->type = FD_MOUSE0;
         f->readable = true;
         f->writable = false;
+        f->nonblock = (flags & O_NONBLOCK) != 0;
     }
     else if (path_is_console(path))
     {

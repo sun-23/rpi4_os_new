@@ -1,6 +1,7 @@
 // src/kernel/usbhid.c
 #include "spinlock.h"
 #include "usbhid.h"
+#include "proc.h"
 
 #define KBD_BUF_SIZE 128
 #define MOUSE_BUF_SIZE 64
@@ -45,42 +46,45 @@ void usbhid_init(void)
     initlock(&mouse_rx.lock, "mouse_rx");
 }
 
-static void kbd_push_char(char c)
-{
-    acquire(&kbd_rx.lock);
-    if ((kbd_rx.w - kbd_rx.r) < KBD_BUF_SIZE)
-    {
-        kbd_rx.buf[kbd_rx.w % KBD_BUF_SIZE] = c;
-        kbd_rx.w++;
-    }
-    release(&kbd_rx.lock);
+int console_try_getc(void){
+    return console_getc_blocking(true);
 }
 
-int console_try_getc(void)
+int console_getc_blocking(bool nonblock)
 {
     int ch = -1;
     acquire(&kbd_rx.lock);
-    if (kbd_rx.r < kbd_rx.w)
+    while (kbd_rx.r == kbd_rx.w)
     {
-        ch = (u8)kbd_rx.buf[kbd_rx.r % KBD_BUF_SIZE];
-        kbd_rx.r++;
+        if (nonblock || myproc()->killed)
+        {
+            release(&kbd_rx.lock);
+            return -1;
+        }
+        sleep(&kbd_rx, &kbd_rx.lock);
     }
+    ch = (u8)kbd_rx.buf[kbd_rx.r % KBD_BUF_SIZE];
+    kbd_rx.r++;
     release(&kbd_rx.lock);
     return ch;
 }
 
-bool mouse_read_event(MouseEvent *out)
+bool mouse_read_event(MouseEvent *out, bool nonblock)
 {
-    bool ok = false;
     acquire(&mouse_rx.lock);
-    if (mouse_rx.r < mouse_rx.w)
+    while (mouse_rx.r == mouse_rx.w)
     {
-        *out = mouse_rx.buf[mouse_rx.r % MOUSE_BUF_SIZE];
-        mouse_rx.r++;
-        ok = true;
+        if (nonblock || myproc()->killed)
+        {
+            release(&mouse_rx.lock);
+            return false;
+        }
+        sleep(&mouse_rx, &mouse_rx.lock);
     }
+    *out = mouse_rx.buf[mouse_rx.r % MOUSE_BUF_SIZE];
+    mouse_rx.r++;
     release(&mouse_rx.lock);
-    return ok;
+    return true;
 }
 
 void usbhid_handle_report(UsbHidDevice *dev, const u8 *data, u32 len)
@@ -91,6 +95,7 @@ void usbhid_handle_report(UsbHidDevice *dev, const u8 *data, u32 len)
         bool shift = (mod & ((1U << 1) | (1U << 5))) != 0;
         bool ctrl = (mod & ((1U << 0) | (1U << 4))) != 0;
 
+        acquire(&kbd_rx.lock);
         for (int i = 2; i < 8; i++)
         {
             u8 key = data[i];
@@ -112,12 +117,17 @@ void usbhid_handle_report(UsbHidDevice *dev, const u8 *data, u32 len)
                 char ch = shift ? hid_shifted[key] : hid_unshifted[key];
                 if (ctrl && ch >= 'a' && ch <= 'z')
                     ch = (char)(ch - 'a' + 1);
-                if (ch)
-                    kbd_push_char(ch);
+                if (ch && (kbd_rx.w - kbd_rx.r) < KBD_BUF_SIZE)
+                {
+                    kbd_rx.buf[kbd_rx.w % KBD_BUF_SIZE] = ch;
+                    kbd_rx.w++;
+                    wakeup(&kbd_rx);
+                }
             }
         }
         for (int j = 0; j < 6; j++)
             kbd_rx.prev_keys[j] = data[2 + j];
+        release(&kbd_rx.lock);
     }
     else if (dev->protocol == 2 && len >= 3) // HID Boot Mouse
     {
@@ -130,6 +140,7 @@ void usbhid_handle_report(UsbHidDevice *dev, const u8 *data, u32 len)
             ev->dy = (i8)data[2];
             ev->pad = 0;
             mouse_rx.w++;
+            wakeup(&mouse_rx);
         }
         release(&mouse_rx.lock);
     }

@@ -42,6 +42,7 @@ File *file_alloc(void)
             ftable.file[i].pipe = NULL;
             ftable.file[i].off = 0;
             ftable.file[i].is_dir = false;
+            ftable.file[i].nonblock = false;
             release(&ftable.lock);
             return &ftable.file[i];
         }
@@ -150,24 +151,23 @@ isize file_read(File *f, u64 uva, u64 len)
 
     if (f->type == FD_MOUSE0)
     {
-        if (len < sizeof(MouseEvent))
+        xhci_poll();
+        MouseEvent ev;
+        if (!mouse_read_event(&ev, f->nonblock))
+            return 0;
+        if (len < sizeof(ev))
             return -1;
 
-        xhci_poll();
-
-        MouseEvent event;
-        if (!mouse_read_event(&event))
-            return 0; // No event available
-
-        const u8 *src = (const u8 *)&event;
-        for (usize i = 0; i < sizeof(MouseEvent); i++)
+        Proc *p = myproc();
+        const u8 *src = (const u8 *)&ev;
+        for (usize i = 0; i < sizeof(ev); i++)
         {
             u64 pa = walkaddr_write(p->pagetable, uva + i);
             if (!pa)
                 return -1;
             *(u8 *)P2V(pa) = src[i];
         }
-        return (isize)sizeof(MouseEvent);
+        return (isize)sizeof(ev);
     }
 
     if (f->type == FD_PIPE)

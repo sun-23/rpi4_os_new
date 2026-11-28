@@ -41,7 +41,7 @@ KERN_OBJS := $(patsubst $(KERN_DIR)/%.S,$(BUILD_DIR)/kernel/%.o,$(KERN_ASM)) \
 USR_SRCS := $(wildcard $(USR_DIR)/*.c)
 USR_BINS := $(patsubst $(USR_DIR)/%.c,$(BUILD_DIR)/usr/%,$(USR_SRCS))
 
-USR_PROGS := init sh ls cat fbdemo testmouse testcow testfat
+USR_PROGS := init sh ls cat fbdemo testmouse testcow testfat testusb
 USR_ELFS  := $(addprefix $(BUILD_DIR)/usr/,$(addsuffix .elf,$(USR_PROGS)))
 
 TARGET_ELF := $(BUILD_DIR)/kernel8.elf
@@ -84,6 +84,13 @@ $(BUILD_DIR)/usr/%.elf: $(USR_DIR)/%.c $(USR_DIR)/ulib.c $(USR_DIR)/user.ld
 	@mkdir -p $(dir $@)
 	$(CC) $(USR_CFLAGS) $(USR_LDFLAGS) $< $(USR_DIR)/ulib.c -o $@
 
+# To delete and re-add the USB mouse in the QEMU monitor, 
+# give the QEMU USB mouse an explicit id= on the qemu-system-aarch64 
+# command line (e.g., -device usb-mouse,id=m1 instead of -device usb-mouse):
+QEMU_USB_FLAGS = -device qemu-xhci,bus=pcie.1,id=xhci,msi=off,msix=off \
+                 -device usb-kbd,bus=xhci.0,id=k1 \
+                 -device usb-mouse,bus=xhci.0,id=m1
+
 # Create a 64 MB FAT32 SD card image containing INIT.ELF
 $(SD_IMG): $(USR_ELFS) tools/mkfs_fat32.py
 	python3 tools/mkfs_fat32.py $@ $(USR_ELFS)
@@ -101,11 +108,17 @@ run: $(TARGET_IMG)
 		-kernel $(TARGET_IMG) \
 		-dtb bcm2711-rpi-4-b.dtb \
   		-drive file=$(SD_IMG),if=sd,format=raw \
-		-device qemu-xhci,bus=pcie.1,id=xhci,msi=off,msix=off \
-		-device usb-kbd,bus=xhci.0 \
-		-device usb-mouse,bus=xhci.0 \
+		$(QEMU_USB_FLAGS) \
 		-display cocoa \
 		-serial stdio
+
+# Test Hot-Plug in QEMU Monitor:Open the monitor via View -> compat_monitor() in the QEMU menu bar
+# run (qemu) device_del m1 -> stdio will show xhci: detached USB HID Mouse on port ... (slot ...)
+# run (qemu) device_add usb-mouse,bus=xhci.0,id=m1 -> qemu stdio will show -> xhci: enumerated USB HID Mouse on port ... (slot ..., dci 3, mps=4)
+
+#		-device qemu-xhci,bus=pcie.1,id=xhci,msi=off,msix=off \
+#		-device usb-kbd,bus=xhci.0 \
+#		-device usb-mouse,bus=xhci.0 \
 
 # Run QEMU paused at _start for GDB attachment (`target remote :1234`)
 run-gdb: $(TARGET_ELF) $(TARGET_IMG)

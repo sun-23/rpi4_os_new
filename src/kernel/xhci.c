@@ -43,6 +43,7 @@
 #define PORTSC_PEC (1U << 18)
 #define PORTSC_PRC (1U << 21)
 #define PORTSC_W1C_MASK (PORTSC_CSC | PORTSC_PEC | (1U << 19) | (1U << 20) | PORTSC_PRC | (1U << 22) | (1U << 23))
+#define PORTSC_PRESERVE_MASK (~(PORTSC_W1C_MASK | PORTSC_PED))
 
 // TRB Types
 #define TRB_TYPE_NORMAL 1U
@@ -69,6 +70,8 @@
 #define TRB_GET_TYPE(ctrl) (((ctrl) >> 10) & 0x3FU)
 #define TRB_GET_COMP_CODE(st) (((st) >> 24) & 0xFFU)
 
+#define TRB_TYPE_DISABLE_SLOT 10U
+
 typedef struct __attribute__((packed))
 {
     u64 ring_seg_base;
@@ -91,6 +94,8 @@ static struct
 
     u64 *dcbaa;
     void *dev_ctx[XHCI_MAX_SLOTS + 1];
+    u8 *in_ctx_buf;
+    u8 *desc_buf;
 
     XhciTrb *cmd_ring;
     u32 cmd_enq;
@@ -183,7 +188,57 @@ static void ring_enqueue(XhciTrb *ring, u32 *enq, u8 *ccs, u64 param, u32 status
     *enq = idx;
 }
 
-static bool xhci_wait_event(u8 expected_type, u8 *out_slot, u8 *out_cc, u32 timeout_ms)
+static void zero_page(void *p)
+{
+    u64 *q = (u64 *)p;
+    for (usize i = 0; i < PGSIZE / 8; i++)
+        q[i] = 0;
+}
+
+static inline void xhci_ack_interrupts(void)
+{
+    u64 ir0 = xhci.rt_base + 0x20UL;
+    device_put_u32(xhci.op_base + XHCI_OP_USBSTS, USBSTS_EINT);
+    device_put_u32(ir0 + 0x00UL, (1U << 1) | 1U); // IE=1, clear IP (RW1C)
+}
+
+static void xhci_handle_hid_transfer(UsbHidDevice *dev, u32 status)
+{
+    u32 xfer_len = dev->intr_mps ? dev->intr_mps : 8;
+    u32 rem = status & 0xFFFFFFU;
+    u32 actual_len = (xfer_len >= rem) ? (xfer_len - rem) : xfer_len;
+    usbhid_handle_report(dev, dev->intr_buf, actual_len);
+
+    // Re-arm next Interrupt IN transfer
+    ring_enqueue(dev->intr_ring, &dev->intr_enq, &dev->intr_ccs,
+                 V2P((u64)dev->intr_buf), xfer_len,
+                 TRB_TYPE(TRB_TYPE_NORMAL) | TRB_ISP | TRB_IOC);
+    ring_doorbell(dev->slot_id, dev->intr_ep_num);
+}
+
+static void xhci_teardown_port(u8 port_id)
+{
+    for (u32 i = 0; i < XHCI_MAX_SLOTS; i++)
+    {
+        UsbHidDevice *dev = &xhci.hid_devs[i];
+        if (dev->active && dev->port_id == port_id)
+        {
+            u8 slot_id = dev->slot_id;
+            dev->active = false;
+            arch_dsb_sy();
+
+            // Queue Disable Slot command without blocking inside IRQ context
+            ring_enqueue(xhci.cmd_ring, &xhci.cmd_enq, &xhci.cmd_ccs,
+                         0, 0, TRB_TYPE(TRB_TYPE_DISABLE_SLOT) | ((u32)slot_id << 24));
+            ring_doorbell(0, 0);
+
+            kprintf("xhci: detached USB HID %s on port %u (slot %u)\n",
+                    dev->protocol == 1 ? "Keyboard" : "Mouse", port_id, slot_id);
+        }
+    }
+}
+
+static bool xhci_wait_event(u8 expected_type, u8 expected_slot, u8 *out_slot, u8 *out_cc, u32 timeout_ms)
 {
     u64 ir0 = xhci.rt_base + 0x20UL;
     for (u32 t = 0; t < timeout_ms; t++)
@@ -194,7 +249,8 @@ static bool xhci_wait_event(u8 expected_type, u8 *out_slot, u8 *out_cc, u32 time
         if ((ctrl & TRB_CYCLE) == xhci.evt_ccs)
         {
             u8 type = (u8)TRB_GET_TYPE(ctrl);
-            u8 cc = (u8)TRB_GET_COMP_CODE(ev->status);
+            u32 status = ev->status;
+            u8 cc = (u8)TRB_GET_COMP_CODE(status);
             u8 slot = (u8)((ctrl >> 24) & 0xFFU);
 
             xhci.evt_deq++;
@@ -210,10 +266,19 @@ static bool xhci_wait_event(u8 expected_type, u8 *out_slot, u8 *out_cc, u32 time
 
             if (type == TRB_TYPE_PORT_CHG_EVT)
             {
-                // Acknowledge port status change events while waiting for command/transfer
                 continue;
             }
-            if (type == expected_type)
+            if (type == TRB_TYPE_TRANSFER_EVT && slot >= 1 && slot <= XHCI_MAX_SLOTS)
+            {
+                UsbHidDevice *other = &xhci.hid_devs[slot - 1];
+                if (other->active && (expected_type != TRB_TYPE_TRANSFER_EVT || slot != expected_slot))
+                {
+                    xhci_handle_hid_transfer(other, status);
+                    t = 0;
+                    continue;
+                }
+            }
+            if (type == expected_type && (expected_slot == 0 || slot == expected_slot))
             {
                 if (out_slot)
                     *out_slot = slot;
@@ -221,6 +286,9 @@ static bool xhci_wait_event(u8 expected_type, u8 *out_slot, u8 *out_cc, u32 time
                     *out_cc = cc;
                 return (cc == 1 || cc == 13); // 1 = Success, 13 = Short Packet
             }
+            // Re-check immediately if another event is already queued
+            t = (t > 0) ? (t - 1) : 0;
+            continue;
         }
         delay_ms(1);
     }
@@ -231,7 +299,7 @@ static bool xhci_send_cmd(u64 param, u32 status, u32 ctrl, u8 *out_slot, u8 *out
 {
     ring_enqueue(xhci.cmd_ring, &xhci.cmd_enq, &xhci.cmd_ccs, param, status, ctrl);
     ring_doorbell(0, 0);
-    return xhci_wait_event(TRB_TYPE_CMD_COMP_EVT, out_slot, out_cc, 500);
+    return xhci_wait_event(TRB_TYPE_CMD_COMP_EVT, 0, out_slot, out_cc, 500);
 }
 
 static bool xhci_control_xfer(UsbHidDevice *dev, u8 bmReqType, u8 bReq, u16 wVal, u16 wIdx, u16 wLen, void *data_dma)
@@ -262,7 +330,7 @@ static bool xhci_control_xfer(UsbHidDevice *dev, u8 bmReqType, u8 bReq, u16 wVal
 
     ring_doorbell(dev->slot_id, 1); // DCI 1 = EP0
     u8 cc = 0;
-    return xhci_wait_event(TRB_TYPE_TRANSFER_EVT, NULL, &cc, 500);
+    return xhci_wait_event(TRB_TYPE_TRANSFER_EVT, dev->slot_id, NULL, &cc, 500);
 }
 
 static u16 default_ep0_mps(u8 speed)
@@ -283,18 +351,52 @@ static void xhci_setup_hid_device(u8 port_idx, u8 speed)
         return;
     }
 
-    // Allocate 1 DMA page for Device Output Context + Input Context + EP0 Ring
-    u8 *ctx_page = (u8 *)kalloc_dma(1);
-    if (!ctx_page)
+    // Allocate (or reuse on hot-plug) DMA pages for Device Output Context + EP0 Ring
+    if (!xhci.dev_ctx[slot_id])
+    {
+        xhci.dev_ctx[slot_id] = kalloc_dma(1);
+        if (!xhci.dev_ctx[slot_id])
+            return;
+    }
+    else
+    {
+        zero_page(xhci.dev_ctx[slot_id]);
+    }
+
+    UsbHidDevice *dev = &xhci.hid_devs[slot_id - 1];
+    XhciTrb *ep0_ring = dev->ep0_ring ? dev->ep0_ring : (XhciTrb *)kalloc_dma(1);
+    XhciTrb *intr_ring = dev->intr_ring ? dev->intr_ring : (XhciTrb *)kalloc_dma(1);
+    u8 *intr_buf = dev->intr_buf ? dev->intr_buf : (u8 *)kalloc_dma(1);
+    if (!ep0_ring || !intr_ring || !intr_buf || !xhci.in_ctx_buf || !xhci.desc_buf)
         return;
 
-    u8 *out_ctx = ctx_page;
-    u8 *in_ctx = ctx_page + 2048;
-    XhciTrb *ep0_ring = (XhciTrb *)kalloc_dma(1);
-    if (!ep0_ring)
-        return;
+    zero_page(ep0_ring);
+    zero_page(intr_ring);
+    zero_page(intr_buf);
+    zero_page(xhci.in_ctx_buf);
+    zero_page(xhci.desc_buf);
 
-    xhci.dev_ctx[slot_id] = out_ctx;
+    dev->active = false;
+    dev->slot_id = slot_id;
+    dev->port_id = port_idx + 1;
+    dev->speed = speed;
+    dev->protocol = 0;
+    dev->iface_num = 0;
+    dev->intr_ep_num = 0;
+    dev->intr_mps = 0;
+    dev->intr_interval = 0;
+    dev->ep0_ring = ep0_ring;
+    dev->ep0_enq = 0;
+    dev->ep0_ccs = 1;
+    dev->intr_ring = intr_ring;
+    dev->intr_enq = 0;
+    dev->intr_ccs = 1;
+    dev->intr_buf = intr_buf;
+
+    u8 *out_ctx = (u8 *)xhci.dev_ctx[slot_id];
+    u8 *in_ctx = xhci.in_ctx_buf;
+    u8 *desc_buf = xhci.desc_buf;
+
     xhci.dcbaa[slot_id] = V2P((u64)out_ctx);
     arch_dsb_sy();
 
@@ -324,19 +426,7 @@ static void xhci_setup_hid_device(u8 port_idx, u8 speed)
         return;
     }
 
-    UsbHidDevice *dev = &xhci.hid_devs[slot_id - 1];
-    dev->slot_id = slot_id;
-    dev->port_id = port_idx + 1;
-    dev->speed = speed;
-    dev->ep0_ring = ep0_ring;
-    dev->ep0_enq = 0;
-    dev->ep0_ccs = 1;
-
     // Fetch Configuration Descriptor (first 64 bytes) to find HID Boot Keyboard/Mouse
-    u8 *desc_buf = (u8 *)kalloc_dma(1);
-    if (!desc_buf)
-        return;
-
     if (!xhci_control_xfer(dev, 0x80, 6, (2U << 8) | 0, 0, 64, desc_buf))
     {
         kprintf("xhci: GET_DESCRIPTOR(Config) failed slot %u\n", slot_id);
@@ -404,11 +494,6 @@ static void xhci_setup_hid_device(u8 port_idx, u8 speed)
     xhci_control_xfer(dev, 0x21, 10, 0, dev->iface_num, 0, NULL);
 
     // Configure Interrupt IN Endpoint via Configure Endpoint Command
-    dev->intr_ring = (XhciTrb *)kalloc_dma(1);
-    dev->intr_buf = (u8 *)kalloc_dma(1);
-    dev->intr_enq = 0;
-    dev->intr_ccs = 1;
-
     for (usize i = 0; i < 2048; i++)
         in_ctx[i] = 0;
 
@@ -512,6 +597,10 @@ bool xhci_init(void)
     }
     device_put_u64(xhci.op_base + XHCI_OP_DCBAAP, V2P((u64)xhci.dcbaa));
 
+    // Allocate shared scratch Input Context & Descriptor DMA pages
+    xhci.in_ctx_buf = (u8 *)kalloc_dma(1);
+    xhci.desc_buf = (u8 *)kalloc_dma(1);
+
     // Allocate Command Ring (64 TRBs)
     xhci.cmd_ring = (XhciTrb *)kalloc_dma(1);
     xhci.cmd_enq = 0;
@@ -556,14 +645,14 @@ bool xhci_init(void)
             if (!(sc & PORTSC_PED))
             {
                 // USB 2.0 port requires Port Reset (PR) before it enters Enabled state
-                u32 rst = (sc & ~PORTSC_W1C_MASK) | PORTSC_PR;
+                u32 rst = (sc & PORTSC_PRESERVE_MASK) | PORTSC_PR;
                 device_put_u32(xhci.op_base + XHCI_OP_PORTSC(p), rst);
                 for (int w = 0; w < 100; w++)
                 {
                     sc = device_get_u32(xhci.op_base + XHCI_OP_PORTSC(p));
                     if (sc & PORTSC_PRC)
                     {
-                        device_put_u32(xhci.op_base + XHCI_OP_PORTSC(p), (sc & ~PORTSC_W1C_MASK) | PORTSC_PRC);
+                        device_put_u32(xhci.op_base + XHCI_OP_PORTSC(p), (sc & PORTSC_PRESERVE_MASK) | PORTSC_PRC);
                         break;
                     }
                     delay_ms(1);
@@ -579,6 +668,7 @@ bool xhci_init(void)
         }
     }
 
+    xhci_ack_interrupts();
     initlock(&xhci.lock, "xhci");
     xhci.initialized = true;
     return true;
@@ -601,6 +691,8 @@ void xhci_poll(void)
 
         u8 type = (u8)TRB_GET_TYPE(ctrl);
         u8 slot = (u8)((ctrl >> 24) & 0xFFU);
+        u32 status = ev->status;
+        u64 param = ev->param;
 
         xhci.evt_deq++;
         if (xhci.evt_deq == XHCI_RING_TRBS)
@@ -616,14 +708,52 @@ void xhci_poll(void)
             UsbHidDevice *dev = &xhci.hid_devs[slot - 1];
             if (dev->active)
             {
-                usbhid_handle_report(dev, dev->intr_buf, 8);
-                // Re-arm next Interrupt IN transfer
-                ring_enqueue(dev->intr_ring, &dev->intr_enq, &dev->intr_ccs,
-                             V2P((u64)dev->intr_buf), 8,
-                             TRB_TYPE(TRB_TYPE_NORMAL) | TRB_ISP | TRB_IOC);
-                ring_doorbell(dev->slot_id, dev->intr_ep_num);
+                xhci_handle_hid_transfer(dev, status);
+            }
+        }
+        else if (type == TRB_TYPE_PORT_CHG_EVT)
+        {
+            u8 port_id = (u8)((param >> 24) & 0xFFU);
+            if (port_id >= 1 && port_id <= xhci.max_ports)
+            {
+                u8 p = port_id - 1;
+                u32 sc = device_get_u32(xhci.op_base + XHCI_OP_PORTSC(p));
+                // Clear change bits (W1C) without clearing RW1CS PORTSC_PED
+                device_put_u32(xhci.op_base + XHCI_OP_PORTSC(p),
+                               (sc & PORTSC_PRESERVE_MASK) | PORTSC_W1C_MASK);
+
+                if (sc & PORTSC_CCS)
+                {
+                    // Device attached: issue Port Reset (PR) if not yet enabled
+                    if (!(sc & PORTSC_PED))
+                    {
+                        u32 rst = (sc & PORTSC_PRESERVE_MASK) | PORTSC_PR;
+                        device_put_u32(xhci.op_base + XHCI_OP_PORTSC(p), rst);
+                    }
+                    else
+                    {
+                        // Port Reset completed (PRC -> PED=1): enumerate device
+                        bool already_active = false;
+                        for (u32 i = 0; i < XHCI_MAX_SLOTS; i++)
+                        {
+                            if (xhci.hid_devs[i].active && xhci.hid_devs[i].port_id == port_id)
+                                already_active = true;
+                        }
+                        if (!already_active)
+                        {
+                            u8 speed = (u8)((sc & PORTSC_SPEED_MASK) >> PORTSC_SPEED_SHIFT);
+                            xhci_setup_hid_device(p, speed);
+                        }
+                    }
+                }
+                else
+                {
+                    // Device detached (CCS == 0)
+                    xhci_teardown_port(port_id);
+                }
             }
         }
     }
+    xhci_ack_interrupts();
     release(&xhci.lock);
 }

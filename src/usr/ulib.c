@@ -153,6 +153,12 @@ void printf(const char *fmt, ...)
             left_align = true;
             p++;
         }
+        bool zero_pad = false;
+        if (*p == '0')
+        {
+            zero_pad = true;
+            p++;
+        }
         int width = 0;
         while (*p >= '0' && *p <= '9')
         {
@@ -191,6 +197,17 @@ void printf(const char *fmt, ...)
             {
                 write(1, "-", 1);
                 v = -v;
+                if (width > 0)
+                    width--;
+            }
+            if (width > 0 && !left_align)
+            {
+                u64 t = (u64)v;
+                int digits_len = (t == 0) ? 1 : 0;
+                while (t > 0) { digits_len++; t /= 10; }
+                char pad = zero_pad ? '0' : ' ';
+                for (int i = digits_len; i < width; i++)
+                    write(1, &pad, 1);
             }
             print_uint((u64)v, 10);
         }

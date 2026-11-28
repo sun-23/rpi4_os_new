@@ -25,6 +25,8 @@
 #define GICC_EOIR (GICC_BASE + 0x010)
 
 #define IRQ_TIMER_PPI 30
+#define IRQ_PCIE_INTA 175U
+#define IRQ_PCIE_MSI 180U
 
 void gic_enable_irq(u32 irq, u8 cpu_mask);
 void gic_init_distributor(void);

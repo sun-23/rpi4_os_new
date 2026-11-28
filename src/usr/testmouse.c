@@ -61,7 +61,7 @@ void _start(void)
     int my = (int)info.height / 2;
     fill_rect(fb, &info, mx - 2, my - 2, 10, 10, cursor_color);
 
-    int mfd = open("/dev/mouse0", O_RDONLY);
+    int mfd = open("/dev/mouse0", O_RDONLY | O_NONBLOCK);
     printf("mfd=%d\n", mfd);
     MouseEvent ev;
 

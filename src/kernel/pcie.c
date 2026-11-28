@@ -35,6 +35,16 @@
 #define PCIE_HARD_DEBUG_CLKREQ_DEBUG_ENABLE (1U << 1)
 #define PCIE_HARD_DEBUG_SERDES_IDDQ (1U << 27)
 
+#define PCIE_MISC_MSI_BAR_CONFIG_LO 0x4044UL
+#define PCIE_MISC_MSI_BAR_CONFIG_HI 0x4048UL
+#define PCIE_MISC_MSI_DATA_CONFIG 0x404CUL
+#define PCIE_MSI_INTR2_STATUS 0x4500UL
+#define PCIE_MSI_INTR2_CLR 0x4508UL
+#define PCIE_MSI_INTR2_MASK_SET 0x4510UL
+#define PCIE_MSI_INTR2_MASK_CLR 0x4514UL
+
+#define PCIE_MSI_TARGET_ADDR 0xFFFFFFF0ULL
+
 #define VL805_BUS 1U
 #define VL805_DEV 0U
 #define VL805_FN 0U
@@ -170,7 +180,7 @@ bool pcie_init(void)
     pci_cfg_write32(VL805_BUS, VL805_DEV, VL805_FN, 0x10, VL805_BAR0_PCI_ADDR);
     pci_cfg_write32(VL805_BUS, VL805_DEV, VL805_FN, 0x14, 0);
     u32 cmd = pci_cfg_read32(VL805_BUS, VL805_DEV, VL805_FN, 0x04);
-    pci_cfg_write32(VL805_BUS, VL805_DEV, VL805_FN, 0x04, cmd | 0x06U);
+    pci_cfg_write32(VL805_BUS, VL805_DEV, VL805_FN, 0x04, (cmd & ~(1U << 10)) | 0x06U);
 
     // 10. Notify VideoCore GPU via Mailbox 0x00030058 ONLY on real VIA VL805 (0x1106)
     if (vid == 0x1106U)
@@ -180,6 +190,47 @@ bool pcie_init(void)
         delay_ms(100);
     }
 
+    // 11. Configure BCM2711 PCIe MSI Controller -> GIC-400 SPI 148 (INTID 180)
+    device_put_u32(PCIE_BASE + PCIE_MSI_INTR2_MASK_SET, 0xFFFFFFFFU);
+    device_put_u32(PCIE_BASE + PCIE_MSI_INTR2_CLR, 0xFFFFFFFFU);
+    device_put_u32(PCIE_BASE + PCIE_MISC_MSI_BAR_CONFIG_LO, (u32)PCIE_MSI_TARGET_ADDR | 1U);
+    device_put_u32(PCIE_BASE + PCIE_MISC_MSI_BAR_CONFIG_HI, (u32)(PCIE_MSI_TARGET_ADDR >> 32));
+    // Match 32-vector MSI mask (0xFFE0) with base data 0x6540
+    device_put_u32(PCIE_BASE + PCIE_MISC_MSI_DATA_CONFIG, 0xFFE06540U);
+    device_put_u32(PCIE_BASE + PCIE_MSI_INTR2_MASK_CLR, 0xFFFFFFFFU);
+
+    // Walk endpoint PCI Capability List to enable MSI (Cap ID = 0x05)
+    u32 status_cap = pci_cfg_read32(VL805_BUS, VL805_DEV, VL805_FN, 0x04);
+    if (status_cap & (1U << 20)) // Capabilities List supported
+    {
+        u8 cap_ptr = (u8)(pci_cfg_read32(VL805_BUS, VL805_DEV, VL805_FN, 0x34) & 0xFCU);
+        while (cap_ptr != 0)
+        {
+            u32 cap_hdr = pci_cfg_read32(VL805_BUS, VL805_DEV, VL805_FN, cap_ptr);
+            if ((cap_hdr & 0xFFU) == 0x05U) // PCI_CAP_ID_MSI
+            {
+                u16 msi_ctrl = (u16)(cap_hdr >> 16);
+                bool is_64bit = (msi_ctrl & (1U << 7)) != 0;
+                pci_cfg_write32(VL805_BUS, VL805_DEV, VL805_FN, cap_ptr + 4, (u32)PCIE_MSI_TARGET_ADDR);
+                if (is_64bit)
+                {
+                    pci_cfg_write32(VL805_BUS, VL805_DEV, VL805_FN, cap_ptr + 8, 0);
+                    pci_cfg_write32(VL805_BUS, VL805_DEV, VL805_FN, cap_ptr + 12, 0x6540U);
+                }
+                else
+                {
+                    pci_cfg_write32(VL805_BUS, VL805_DEV, VL805_FN, cap_ptr + 8, 0x6540U);
+                }
+                // Set MSI Enable bit (bit 0 of Message Control, bit 16 of dword 0)
+                pci_cfg_write32(VL805_BUS, VL805_DEV, VL805_FN, cap_ptr,
+                                (cap_hdr & 0xFFFFU) | ((u32)(msi_ctrl | 0x0001U) << 16));
+                kprintf("pcie: MSI enabled at cap 0x%x (64bit=%d)\n", cap_ptr, is_64bit);
+                break;
+            }
+            cap_ptr = (u8)((cap_hdr >> 8) & 0xFCU);
+        }
+    }
+
     // Verify xHCI Capability Registers are readable at VL805_MMIO_KVA
     u32 cap0 = device_get_u32(VL805_MMIO_KVA + 0x00);
     kprintf("pcie: BAR0=0x%x | xHCI CAPLENGTH=0x%x HCIVERSION=0x%x\n",
@@ -187,4 +238,11 @@ bool pcie_init(void)
             cap0 & 0xFFU, (cap0 >> 16) & 0xFFFFU);
 
     return (cap0 != 0xFFFFFFFFU && cap0 != 0);
+}
+
+void pcie_msi_ack(void)
+{
+    u32 status = device_get_u32(PCIE_BASE + PCIE_MSI_INTR2_STATUS);
+    if (status)
+        device_put_u32(PCIE_BASE + PCIE_MSI_INTR2_CLR, status);
 }

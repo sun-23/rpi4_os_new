@@ -9,3 +9,4 @@
 bool pcie_init(void);
 u32 pci_cfg_read32(u32 bus, u32 dev, u32 fn, u32 reg);
 void pci_cfg_write32(u32 bus, u32 dev, u32 fn, u32 reg, u32 val);
+void pcie_msi_ack(void);

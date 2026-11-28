@@ -1,8 +1,10 @@
 #include <stdint.h>
 #include "gic.h"
 #include "aarch64.h"
+#include "pcie.h"
 #include "proc.h"
 #include "xhci.h"
+#include "printf.h"
 
 static uint64_t timer_interval = 0;
 
@@ -34,7 +36,9 @@ void gic_init_distributor(void)
         GICD_ITARGETSR[i] = 0x01; // Default route SPIs to Core 0
     }
 
-    device_put_u32(GICD_CTLR, 1); // Enable Group 0 forwarding
+    gic_enable_irq(IRQ_PCIE_INTA, 0x01); // Route PCIe legacy INTA (SPI 143, QEMU) to Core 0
+    gic_enable_irq(IRQ_PCIE_MSI, 0x01);  // Route BCM2711 PCIe MSI (SPI 148, real Pi 4B) to Core 0
+    device_put_u32(GICD_CTLR, 1);        // Enable Group 0 forwarding
     arch_dsb_sy();
 }
 
@@ -63,10 +67,24 @@ void timer_init(uint32_t hz)
     gic_enable_irq(IRQ_TIMER_PPI, 0x01);
 }
 
+static bool msi_logged = false;
+
 void handle_irq_c(void)
 {
     u32 iar = device_get_u32(GICC_IAR);
     u32 irq = iar & 0x3FF;
+
+    if (irq == IRQ_PCIE_MSI || irq == IRQ_PCIE_INTA)
+    {
+        if (!msi_logged)
+        {
+            kprintf("gic: received PCIe IRQ (intid=%u)\n", irq);
+            msi_logged = true;
+        }
+        if (irq == IRQ_PCIE_MSI)
+            pcie_msi_ack();
+        xhci_poll();
+    }
 
     if (irq < 1020)
     {
@@ -76,13 +94,8 @@ void handle_irq_c(void)
     if (irq == IRQ_TIMER_PPI)
     {
         asm volatile("msr cntp_tval_el0, %0" ::"r"(timer_interval));
-        // Future Lab 2 hook: tick() / yield()
         if (myproc() != NULL)
         {
-            if (cpuid() == 0)
-            {
-                xhci_poll();
-            }
             yield();
         }
     }
