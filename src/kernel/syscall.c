@@ -9,6 +9,7 @@
 #include "vm.h"
 #include "file.h"
 #include "fb.h"
+#include "shm.h"
 
 #define USER_MMAP_BASE 0x40000000ULL
 
@@ -173,8 +174,12 @@ static i64 sys_pipe2(Trapframe *tf)
     Proc *p = myproc();
     File *rf = NULL, *wf = NULL;
 
+    int flags = (int)tf->regs[1];
+
     if (pipe_alloc(&rf, &wf) < 0)
         return -1;
+
+    rf->nonblock = (flags & O_NONBLOCK) != 0;
 
     int fd0 = fd_alloc(rf);
     if (fd0 < 0)
@@ -429,8 +434,9 @@ static i64 sys_mmap(Trapframe *tf)
     if (!fb || !fb->addr)
         return -1;
 
-    u32 total_size = fb->size ? fb->size : (fb->pitch * fb->height);
-    u64 map_len = PGROUNDUP(length ? length : total_size);
+    u32 pitch_size = fb->pitch * fb->height;
+    u32 total_size = (fb->size > pitch_size) ? fb->size : pitch_size;
+    u64 map_len = PGROUNDUP(length > total_size ? length : total_size);
     if (offset >= total_size || offset + map_len > PGROUNDUP(total_size))
         return -1;
 
@@ -450,15 +456,31 @@ void handle_sync_c(Trapframe *tf)
     u64 esr = arch_get_esr();
     u32 ec = (u32)((esr >> 26) & 0x3F);
 
+    // Catch kernel-stack overflow before it silently corrupts the page below
+    Proc *cur = myproc();
+    if (cur && cur->kstack &&
+        ((u64)tf < cur->kstack || (u64)tf >= cur->kstack + PGSIZE))
+    {
+        kprintf("\n[KERNEL STACK OVERFLOW] pid=%d tf=%p kstack=0x%llx\n",
+                cur->pid, tf, cur->kstack);
+        PANIC();
+    }
+
     /// EC == 0x24: Data abort from a load or store instruction (from EL0)
     if (ec == 0x24)
     {
         u64 far = arch_get_far();
         bool is_write = ((esr >> 6) & 1) != 0;
-        if (is_write && uvm_cow_fault(myproc()->pagetable, far) == 0)
+        int cow = -99;
+        if (is_write && cur && cur->pagetable)
+            cow = uvm_cow_fault(cur->pagetable, far);
+        if (cow == 0)
         {
             return;
         }
+        kprintf("[dbg] cow FAILED pid=%d far=0x%llx wr=%d pt=%p cow=%d\n",
+                cur ? cur->pid : -1, far, (int)is_write,
+                cur ? (void *)cur->pagetable : 0, cow);
     }
 
     // EC == 0x15: SVC instruction execution in AArch64 (from EL0)
@@ -519,6 +541,15 @@ void handle_sync_c(Trapframe *tf)
             break;
         case SYS_fb_info:
             ret = sys_fb_info(tf);
+            break;
+        case SYS_shm_create:
+            ret = sys_shm_create(tf->regs[0]);
+            break;
+        case SYS_shm_map:
+            ret = sys_shm_map((int)tf->regs[0]);
+            break;
+        case SYS_shm_destroy:
+            ret = sys_shm_destroy((int)tf->regs[0]);
             break;
         default:
             kprintf("syscall: unknown sysnum %llu (pid %d)\n", num, myproc()->pid);

@@ -59,28 +59,84 @@ static struct
     u32 sectors_per_cluster;
     u32 root_cluster;
     u32 bytes_per_cluster;
+    u32 fat_sectors;
+    u32 max_clusters;
 } fs;
 
 static u8 num_fats = 2;
-static u32 total_clusters = 0;
+static u32 next_free_hint = 2;
+
+// 1-Sector Write-Back Cache สำหรับตาราง FAT (ลดการอ่าน/เขียนซ้ำซ้อน)
+static struct
+{
+    bool valid;
+    bool dirty;
+    u32 sec_idx; // index นับจากเริ่ม FAT0
+    u8 data[SECTOR_SIZE];
+} fat_cache;
 
 static u32 cluster_to_lba(u32 cluster)
 {
     return fs.data_lba + (cluster - 2) * fs.sectors_per_cluster;
 }
 
+void fat32_flush(void)
+{
+    if (!fat_cache.valid || !fat_cache.dirty)
+        return;
+
+    for (u32 f = 0; f < num_fats; f++)
+    {
+        u32 lba = fs.fat_lba + f * fs.fat_sectors + fat_cache.sec_idx;
+        emmc_write_blocks(lba, 1, fat_cache.data);
+    }
+    fat_cache.dirty = false;
+}
+
+static u8 *get_fat_sector(u32 sec_idx)
+{
+    if (fat_cache.valid && fat_cache.sec_idx == sec_idx)
+        return fat_cache.data;
+
+    fat32_flush();
+    if (!emmc_read_blocks(fs.fat_lba + sec_idx, 1, fat_cache.data))
+    {
+        fat_cache.valid = false;
+        return NULL;
+    }
+    fat_cache.valid = true;
+    fat_cache.dirty = false;
+    fat_cache.sec_idx = sec_idx;
+    return fat_cache.data;
+}
+
 static u32 next_cluster(u32 cluster)
 {
-    u8 sec[SECTOR_SIZE];
     u32 fat_offset = cluster * 4;
-    u32 fat_sec = fs.fat_lba + (fat_offset / SECTOR_SIZE);
+    u32 sec_idx = fat_offset / SECTOR_SIZE;
     u32 ent_off = fat_offset % SECTOR_SIZE;
 
-    if (!emmc_read_blocks(fat_sec, 1, sec))
+    u8 *sec = get_fat_sector(sec_idx);
+    if (!sec)
         return 0x0FFFFFFFU;
 
-    u32 val = *(u32 *)(sec + ent_off) & 0x0FFFFFFFU;
-    return val;
+    return *(u32 *)(sec + ent_off) & 0x0FFFFFFFU;
+}
+
+static bool write_fat_entry(u32 cluster, u32 value)
+{
+    u32 fat_offset = cluster * 4;
+    u32 sec_idx = fat_offset / SECTOR_SIZE;
+    u32 ent_off = fat_offset % SECTOR_SIZE;
+
+    u8 *sec = get_fat_sector(sec_idx);
+    if (!sec)
+        return false;
+
+    u32 old = *(u32 *)(sec + ent_off);
+    *(u32 *)(sec + ent_off) = (old & 0xF0000000U) | (value & 0x0FFFFFFFU);
+    fat_cache.dirty = true;
+    return true;
 }
 
 static void to_83_name(const char *src, char out[11])
@@ -135,15 +191,12 @@ bool fat32_init(void)
         return false;
     }
 
-    // Check MBR signature 0x55AA and Partition 1 LBA start at offset 0x1BE + 8
     u32 part_start = 0;
     if (mbr[510] == 0x55 && mbr[511] == 0xAA)
     {
         u8 ptype = mbr[0x1BE + 4];
         if (ptype == 0x0B || ptype == 0x0C)
-        {
             part_start = *(u32 *)(mbr + 0x1BE + 8);
-        }
     }
 
     u8 vbr[SECTOR_SIZE];
@@ -157,39 +210,23 @@ bool fat32_init(void)
         return false;
     }
 
+    num_fats = bpb->num_fats;
     fs.part_lba = part_start;
     fs.fat_lba = part_start + bpb->reserved_sectors;
-    fs.data_lba = fs.fat_lba + (bpb->num_fats * bpb->fat_size_32);
+    fs.fat_sectors = bpb->fat_size_32;
+    fs.data_lba = fs.fat_lba + (num_fats * fs.fat_sectors);
     fs.sectors_per_cluster = bpb->sectors_per_cluster;
     fs.root_cluster = bpb->root_cluster;
     fs.bytes_per_cluster = fs.sectors_per_cluster * SECTOR_SIZE;
+    fs.max_clusters = (fs.fat_sectors * SECTOR_SIZE) / 4;
     fs.mounted = true;
 
-    num_fats = bpb->num_fats;
-    total_clusters = (fs.data_lba - fs.fat_lba) / num_fats / 4;
+    next_free_hint = 2;
+    fat_cache.valid = false;
+    fat_cache.dirty = false;
 
     kprintf("fat32: mounted (part_lba=%u, spc=%u, root_clus=%u)\n",
             fs.part_lba, fs.sectors_per_cluster, fs.root_cluster);
-    return true;
-}
-
-static bool write_fat_entry(u32 cluster, u32 value)
-{
-    u8 sec[SECTOR_SIZE];
-    u32 fat_offset = cluster * 4;
-    u32 sec_idx = fat_offset / SECTOR_SIZE;
-    u32 ent_off = fat_offset % SECTOR_SIZE;
-
-    for (u32 f = 0; f < num_fats; f++)
-    {
-        u32 fat_sec = fs.fat_lba + f * ((fs.data_lba - fs.fat_lba) / num_fats) + sec_idx;
-        if (!emmc_read_blocks(fat_sec, 1, sec))
-            return false;
-        u32 old = *(u32 *)(sec + ent_off);
-        *(u32 *)(sec + ent_off) = (old & 0xF0000000U) | (value & 0x0FFFFFFFU);
-        if (!emmc_write_blocks(fat_sec, 1, sec))
-            return false;
-    }
     return true;
 }
 
@@ -200,38 +237,51 @@ static void free_cluster_chain(u32 start_clus)
     {
         u32 nxt = next_cluster(clus);
         write_fat_entry(clus, 0x00000000U);
+        if (clus < next_free_hint)
+            next_free_hint = clus;
         clus = nxt;
     }
+    fat32_flush();
 }
 
-static u32 alloc_cluster(u32 prev_clus)
+static u32 alloc_cluster(u32 prev_clus, bool zero_fill)
 {
-    u8 sec[SECTOR_SIZE];
-    u32 fat_sectors = (fs.data_lba - fs.fat_lba) / num_fats;
-    u32 max_clus = (fat_sectors * SECTOR_SIZE) / 4;
+    if (fs.max_clusters <= 2)
+        return 0;
 
-    for (u32 c = 2; c < max_clus; c++)
+    u32 total = fs.max_clusters - 2;
+    u32 start = next_free_hint;
+    if (start < 2 || start >= fs.max_clusters)
+        start = 2;
+
+    for (u32 step = 0; step < total; step++)
     {
+        u32 c = 2 + ((start - 2 + step) % total);
         if (next_cluster(c) == 0)
         {
             if (!write_fat_entry(c, 0x0FFFFFFFU))
                 return 0;
-
-            for (usize b = 0; b < SECTOR_SIZE; b++)
-                sec[b] = 0;
-            u32 lba = cluster_to_lba(c);
-            for (u32 s = 0; s < fs.sectors_per_cluster; s++)
-                emmc_write_blocks(lba + s, 1, sec);
-
             if (prev_clus >= 2 && prev_clus < 0x0FFFFFF8U)
                 write_fat_entry(prev_clus, c);
+
+            next_free_hint = (c + 1 < fs.max_clusters) ? (c + 1) : 2;
+
+            if (zero_fill)
+            {
+                u8 sec[SECTOR_SIZE];
+                for (usize b = 0; b < SECTOR_SIZE; b++)
+                    sec[b] = 0;
+                u32 lba = cluster_to_lba(c);
+                for (u32 s = 0; s < fs.sectors_per_cluster; s++)
+                    emmc_write_blocks(lba + s, 1, sec);
+            }
             return c;
         }
     }
     return 0;
 }
 
-static bool sync_dir_entry(const FatFile *file)
+static bool sync_dir_entry(FatFile *file)
 {
     u8 sec[SECTOR_SIZE];
     if (!emmc_read_blocks(file->dir_sector, 1, sec))
@@ -240,7 +290,19 @@ static bool sync_dir_entry(const FatFile *file)
     ent->fst_clus_hi = (u16)((file->first_cluster >> 16) & 0xFFFFU);
     ent->fst_clus_lo = (u16)(file->first_cluster & 0xFFFFU);
     ent->file_size = file->size;
-    return emmc_write_blocks(file->dir_sector, 1, sec);
+    if (!emmc_write_blocks(file->dir_sector, 1, sec))
+        return false;
+    file->dirty = false;
+    return true;
+}
+
+void fat32_close(FatFile *file)
+{
+    if (!fs.mounted || !file || !file->valid)
+        return;
+    fat32_flush();
+    if (file->dirty)
+        sync_dir_entry(file);
 }
 
 bool fat32_create(const char *path, bool truncate, FatFile *out)
@@ -254,6 +316,8 @@ bool fat32_create(const char *path, bool truncate, FatFile *out)
         {
             free_cluster_chain(out->first_cluster);
             out->first_cluster = 0;
+            out->cur_cluster = 0;
+            out->cur_clus_idx = 0;
             out->size = 0;
             sync_dir_entry(out);
         }
@@ -283,13 +347,16 @@ bool fat32_create(const char *path, bool truncate, FatFile *out)
                         raw[b] = 0;
                     for (int k = 0; k < 11; k++)
                         ent[i].name[k] = (u8)target[k];
-                    ent[i].attr = 0x20; // Archive
+                    ent[i].attr = 0x20;
 
                     if (!emmc_write_blocks(lba + s, 1, sec))
                         return false;
 
                     out->valid = true;
+                    out->dirty = false;
                     out->first_cluster = 0;
+                    out->cur_cluster = 0;
+                    out->cur_clus_idx = 0;
                     out->size = 0;
                     out->attr = 0x20;
                     out->dir_sector = lba + s;
@@ -300,7 +367,10 @@ bool fat32_create(const char *path, bool truncate, FatFile *out)
         }
         u32 nxt = next_cluster(clus);
         if (nxt >= 0x0FFFFFF8U)
-            nxt = alloc_cluster(clus);
+        {
+            nxt = alloc_cluster(clus, true);
+            fat32_flush();
+        }
         clus = nxt;
     }
     return false;
@@ -315,27 +385,44 @@ isize fat32_write(FatFile *file, const void *src, u32 offset, u32 len)
 
     if (file->first_cluster < 2)
     {
-        u32 first = alloc_cluster(0);
+        u32 first = alloc_cluster(0, false);
         if (!first)
             return -1;
         file->first_cluster = first;
+        file->cur_cluster = first;
+        file->cur_clus_idx = 0;
+        file->dirty = true;
     }
 
     const u8 *in = (const u8 *)src;
-    u32 clus = file->first_cluster;
     u32 target_clus_idx = offset / fs.bytes_per_cluster;
     u32 clus_off = offset % fs.bytes_per_cluster;
 
-    for (u32 i = 0; i < target_clus_idx; i++)
+    // ใช้ Cursor Cache: ถ้าเขียนต่อจากจุดเดิม ให้เดินต่อจาก cur_cluster ทันที
+    u32 clus;
+    u32 cur_idx;
+    if (file->cur_cluster >= 2 && target_clus_idx >= file->cur_clus_idx)
+    {
+        clus = file->cur_cluster;
+        cur_idx = file->cur_clus_idx;
+    }
+    else
+    {
+        clus = file->first_cluster;
+        cur_idx = 0;
+    }
+
+    while (cur_idx < target_clus_idx)
     {
         u32 nxt = next_cluster(clus);
         if (nxt < 2 || nxt >= 0x0FFFFFF8U)
         {
-            nxt = alloc_cluster(clus);
+            nxt = alloc_cluster(clus, false);
             if (!nxt)
                 return -1;
         }
         clus = nxt;
+        cur_idx++;
     }
 
     u8 sec[SECTOR_SIZE];
@@ -344,27 +431,38 @@ isize fat32_write(FatFile *file, const void *src, u32 offset, u32 len)
     while (written < len)
     {
         u32 lba = cluster_to_lba(clus);
-        u32 start_sec = clus_off / SECTOR_SIZE;
-        u32 sec_off = clus_off % SECTOR_SIZE;
 
-        for (u32 s = start_sec; s < fs.sectors_per_cluster && written < len; s++)
+        // Fast path: เขียนเต็ม cluster รวดเดียวด้วย Multi-Block Write
+        if (clus_off == 0 && (len - written) >= fs.bytes_per_cluster)
         {
-            u32 chunk = SECTOR_SIZE - sec_off;
-            if (chunk > len - written)
-                chunk = len - written;
+            if (!emmc_write_blocks(lba, fs.sectors_per_cluster, in + written))
+                return written > 0 ? (isize)written : -1;
+            written += fs.bytes_per_cluster;
+        }
+        else
+        {
+            u32 start_sec = clus_off / SECTOR_SIZE;
+            u32 sec_off = clus_off % SECTOR_SIZE;
 
-            if (sec_off != 0 || chunk != SECTOR_SIZE)
+            for (u32 s = start_sec; s < fs.sectors_per_cluster && written < len; s++)
             {
-                if (!emmc_read_blocks(lba + s, 1, sec))
-                    return -1;
-            }
-            for (u32 b = 0; b < chunk; b++)
-                sec[sec_off + b] = in[written + b];
-            if (!emmc_write_blocks(lba + s, 1, sec))
-                return -1;
+                u32 chunk = SECTOR_SIZE - sec_off;
+                if (chunk > len - written)
+                    chunk = len - written;
 
-            written += chunk;
-            sec_off = 0;
+                if (sec_off != 0 || chunk != SECTOR_SIZE)
+                {
+                    if (!emmc_read_blocks(lba + s, 1, sec))
+                        return written > 0 ? (isize)written : -1;
+                }
+                for (u32 b = 0; b < chunk; b++)
+                    sec[sec_off + b] = in[written + b];
+                if (!emmc_write_blocks(lba + s, 1, sec))
+                    return written > 0 ? (isize)written : -1;
+
+                written += chunk;
+                sec_off = 0;
+            }
         }
 
         clus_off = 0;
@@ -373,17 +471,22 @@ isize fat32_write(FatFile *file, const void *src, u32 offset, u32 len)
             u32 nxt = next_cluster(clus);
             if (nxt < 2 || nxt >= 0x0FFFFFF8U)
             {
-                nxt = alloc_cluster(clus);
+                nxt = alloc_cluster(clus, false);
                 if (!nxt)
                     break;
             }
             clus = nxt;
+            cur_idx++;
         }
     }
 
+    file->cur_cluster = clus;
+    file->cur_clus_idx = cur_idx;
     if (offset + written > file->size)
+    {
         file->size = offset + written;
-    sync_dir_entry(file);
+        file->dirty = true;
+    }
     return (isize)written;
 }
 
@@ -449,7 +552,10 @@ bool fat32_open(const char *path, FatFile *out)
                 if (name_match(ent[i].name, target))
                 {
                     out->valid = true;
+                    out->dirty = false;
                     out->first_cluster = ((u32)ent[i].fst_clus_hi << 16) | ent[i].fst_clus_lo;
+                    out->cur_cluster = out->first_cluster;
+                    out->cur_clus_idx = 0;
                     out->size = ent[i].file_size;
                     out->attr = ent[i].attr;
                     out->dir_sector = lba + s;
@@ -536,7 +642,6 @@ int fat32_read_root_entries(FatDirInfo *out, int max_entries)
                 if (ent[i].name[0] == 0xE5 || (ent[i].attr & 0x0F) == 0x0F)
                     continue;
 
-                // Format 8.3 into "NAME.EXT"
                 int pos = 0;
                 for (int k = 0; k < 8 && ent[i].name[k] != ' '; k++)
                     out[count].name[pos++] = (char)ent[i].name[k];

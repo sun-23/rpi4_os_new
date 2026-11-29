@@ -35,6 +35,9 @@ typedef unsigned long long usize;
 #define SYS_wait4 260
 #define SYS_sysinfo 400
 #define SYS_fb_info 401
+#define SYS_shm_create 402
+#define SYS_shm_map 403
+#define SYS_shm_destroy 404
 
 typedef struct
 {
@@ -75,6 +78,7 @@ i64 write(int fd, const void *buf, usize len);
 int open(const char *path, int flags);
 int close(int fd);
 int pipe(int fds[2]);
+int pipe2(int fds[2], int flags);
 int dup2(int oldfd, int newfd);
 int fork(void);
 int exec(const char *path, const char *const argv[]);
@@ -84,6 +88,9 @@ int getpid(void);
 int getdents(int fd, DirEntry *buf, int max);
 int sysinfo(SysInfo *info);
 void *sbrk(int incr);
+int shm_create(u64 size);
+void *shm_map(int shm_id);
+int shm_destroy(int shm_id);
 
 usize strlen(const char *s);
 int strcmp(const char *s1, const char *s2);

@@ -60,6 +60,8 @@ typedef u64 *pagetable_t;
 
 int uvm_cow_fault(pagetable_t pt, u64 va);
 u64 walkaddr_write(pagetable_t pt, u64 va);
+void uvm_unmap(pagetable_t pt, u64 va);
+int uvm_unmap_phys(pagetable_t pt, u64 va, u64 pa);
 
 void kvm_init(void);
 void kvm_init_hart(void);

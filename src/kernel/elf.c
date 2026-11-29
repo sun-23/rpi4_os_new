@@ -30,7 +30,11 @@ int kexec(const char *path, const char *const argv[])
 
     pagetable_t new_pt = uvm_create();
     if (!new_pt)
+    {
+        kprintf("[dbg] kexec %s: uvm_create failed free=%llu\n", path, (u64)kfree_pages_count());
         return -1;
+    }
+    kprintf("[dbg] kexec %s: free before load=%llu\n", path, (u64)kfree_pages_count());
 
     u64 max_va = 0;
     for (u16 i = 0; i < eh.phnum; i++)
@@ -149,6 +153,7 @@ int kexec(const char *path, const char *const argv[])
     arch_set_ttbr0(V2P((u64)new_pt));
     if (old_pt)
         uvm_free(old_pt, old_sz);
+    kprintf("[dbg] kexec %s: free after old_pt free=%llu\n", path, (u64)kfree_pages_count());
 
     return argc;
 

@@ -111,7 +111,7 @@ isize pipe_write(Pipe *pi, u64 uva, u64 len)
     return (isize)i;
 }
 
-isize pipe_read(Pipe *pi, u64 uva, u64 len)
+isize pipe_read(Pipe *pi, u64 uva, u64 len, bool nonblock)
 {
     Proc *p = myproc();
     u64 i = 0;
@@ -119,7 +119,17 @@ isize pipe_read(Pipe *pi, u64 uva, u64 len)
     acquire(&pi->lock);
     while (pi->nread == pi->nwrite && pi->writeopen)
     {
+        /*Spot-on root cause—pipe_read() returning 0 
+        when nonblock && pi->nread == pi->nwrite && pi->writeopen 
+        made compositor.c mistake "no data yet" (-1 / EAGAIN) 
+        for "client closed pipe" (0 / EOF), 
+        disconnecting every client on its first loop iteration*/
         if (p->killed)
+        {
+            release(&pi->lock);
+            return -1;
+        }
+        if (nonblock)
         {
             release(&pi->lock);
             return -1;

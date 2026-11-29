@@ -113,6 +113,13 @@ void kfree(void *pa)
     usize idx = phys >> PGSHIFT;
 
     acquire(&kmem.lock);
+    if (page_ref[idx] == 0)
+    {
+        release(&kmem.lock);
+        kprintf("[dbg] kfree DOUBLE FREE phys=0x%llx caller=%p\n",
+                phys, __builtin_return_address(0));
+        return;
+    }
     if (page_ref[idx] > 1)
     {
         page_ref[idx]--;
@@ -163,9 +170,14 @@ void *kalloc(void)
     struct run *r = kmem.freelist;
     if (r)
     {
+        u64 idx = V2P((u64)r) >> PGSHIFT;
+        if (page_ref[idx] != 0)
+            kprintf("[dbg] kalloc: page on freelist already has ref=%u phys=0x%llx free=%llu caller=%p\n",
+                    (unsigned)page_ref[idx], V2P((u64)r), (u64)kmem.free_pages,
+                    __builtin_return_address(0));
         kmem.freelist = r->next;
         kmem.free_pages--;
-        page_ref[V2P((u64)r) >> PGSHIFT] = 1;
+        page_ref[idx] = 1;
     }
     release(&kmem.lock);
 

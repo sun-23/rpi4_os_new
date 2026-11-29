@@ -292,7 +292,15 @@ static int uvm_copy_tree(pagetable_t src, pagetable_t dst, int level, u64 va_pre
             // If writable (PTE_AP_RW_ALL = 0b01 << 6), downgrade both parent and child
             // to Read-Only (PTE_AP_RO_ALL = 0b11 << 6) and tag with PTE_COW
             u64 perm = pte & ~PTE_ADDR_MASK;
-            if ((perm & (3ULL << 6)) == PTE_AP_RW_ALL)
+            // if ((perm & (3ULL << 6)) == PTE_AP_RW_ALL)
+            // {
+            //     perm = (perm & ~(3ULL << 6)) | PTE_AP_RO_ALL | PTE_COW;
+            //     src[i] = pa | perm;
+            // }
+            
+            // ข้ามการทำ Copy-on-Write สำหรับช่วง virtual address ของ Shared Memory (0x50000000ULL – 0x70000000ULL) โดยคงสิทธิ์ PTE_AP_RW_ALL เดิมไว้
+            bool is_shm = (va >= 0x50000000ULL && va < 0x70000000ULL);
+            if (!is_shm && (perm & (3ULL << 6)) == PTE_AP_RW_ALL)
             {
                 perm = (perm & ~(3ULL << 6)) | PTE_AP_RO_ALL | PTE_COW;
                 src[i] = pa | perm;
@@ -301,6 +309,9 @@ static int uvm_copy_tree(pagetable_t src, pagetable_t dst, int level, u64 va_pre
             if (mappages(dst, va, PGSIZE, pa, perm) < 0)
                 return -1;
 
+            if (kref_get(pa) == 0)
+                kprintf("[dbg] fork copy: FREED PAGE pa=0x%llx va=0x%llx pid=%d\n",
+                        pa, va, myproc() ? myproc()->pid : -1);
             kref_inc(pa);
         }
     }
@@ -315,6 +326,8 @@ int kfork(void)
         return -1;
 
     np->pagetable = uvm_create();
+    kprintf("[dbg] fork %d -> %d: free before copy=%llu\n",
+            p->pid, np->pid, (u64)kfree_pages_count());
     if (!np->pagetable || uvm_copy_tree(p->pagetable, np->pagetable, 0, 0) < 0)
     {
         if (np->pagetable)
@@ -324,6 +337,9 @@ int kfork(void)
         release(&np->lock);
         return -1;
     }
+
+    kprintf("[dbg] fork %d -> %d: free after copy=%llu\n",
+            p->pid, np->pid, (u64)kfree_pages_count());
 
     // flush the parent's TLB so read-only CoW permissions take effect immediately
     arch_tlbi_vmalle1is();

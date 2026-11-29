@@ -13,6 +13,7 @@
 #include "fat32.h"
 #include "file.h"
 #include "trap.h"
+#include "shm.h"
 #include "syscall.h"
 
 #include "usbhid.h"
@@ -105,6 +106,7 @@ void kmain(void)
     proc_init();
 
     file_init();
+    shm_init();
 
     gic_init_distributor();
     gic_init_cpu();

@@ -1,6 +1,7 @@
 #include "aarch64.h"
 #include "kalloc.h"
 #include "printf.h"
+#include "proc.h"
 #include "vm.h"
 
 // Level 0 page tables:
@@ -175,12 +176,26 @@ static void freewalk(pagetable_t pt, int level)
             u64 child = pte & PTE_ADDR_MASK;
             if (level < 3 && (pte & PTE_TABLE))
             {
+                if (kref_get(child) == 0)
+                {
+                    int dup = 0;
+                    for (int j = 0; j < 512; j++)
+                        if (pt[j] == pte)
+                            dup++;
+                    kprintf("[dbg] freewalk TABLE already free: pt=%p lvl=%d i=%d child=0x%llx pte=0x%llx dup=%d pid=%d\n",
+                            pt, level, i, child, pte, dup, myproc() ? myproc()->pid : -1);
+                }
                 freewalk((pagetable_t)P2V(child), level + 1);
             }
             else if (level == 3)
             {
                 if (child < PHYSTOP)
+                {
+                    if (kref_get(child) == 0)
+                        kprintf("[dbg] freewalk PAGE already free: pt=%p i=%d child=0x%llx pid=%d\n",
+                                pt, i, child, myproc() ? myproc()->pid : -1);
                     kfree((void *)P2V(child));
+                }
                 /* When fbdemo.elf exits, uvm_free() calls freewalk() on p->pagetable. 
                 Because /dev/fb0 pages belong to the VideoCore GPU memory split 
                 (0x3B00_0000–0x4000_0000, outside kalloc's [PGROUNDUP(__stack_top), P2V(PHYSTOP)) pool), 
@@ -190,6 +205,9 @@ static void freewalk(pagetable_t pt, int level)
             pt[i] = 0;
         }
     }
+    if (kref_get(V2P((u64)pt)) == 0)
+        kprintf("[dbg] freewalk SELF already free: pt=%p lvl=%d pid=%d\n",
+                pt, level, myproc() ? myproc()->pid : -1);
     kfree((void *)pt);
 }
 
@@ -197,21 +215,36 @@ void uvm_free(pagetable_t pt, u64 sz)
 {
     (void)sz;
     if (pt)
+    {
+        kprintf("[dbg] uvm_free pt=%p pid=%d free=%llu\n",
+                pt, myproc() ? myproc()->pid : -1, (u64)kfree_pages_count());
         freewalk(pt, 0);
+    }
 }
 
 int uvm_cow_fault(pagetable_t pt, u64 va)
 {
     if (va >= KERNBASE)
+    {
+        kprintf("cow: pid=%d va=0x%llx >= KERNBASE\n", myproc() ? myproc()->pid : -1, va);
         return -1;
+    }
 
     u64 *pte = walk(pt, va, false);
     if (!pte || !(*pte & PTE_VALID) || !(*pte & PTE_COW))
+    {
+        kprintf("cow: pid=%d va=0x%llx pte=%p val=0x%llx (not COW)\n",
+                myproc() ? myproc()->pid : -1, va, pte, pte ? *pte : 0);
         return -1;
+    }
 
     u64 pa = *pte & PTE_ADDR_MASK;
     if (pa >= PHYSTOP)
+    {
+        kprintf("cow: pid=%d va=0x%llx pa=0x%llx >= PHYSTOP\n",
+                myproc() ? myproc()->pid : -1, va, pa);
         return -1;
+    }
 
     // Strip PTE_COW and restore EL0 Read-Write (PTE_AP_RW_ALL = 0b01 << 6)
     u64 perm = (*pte & ~PTE_ADDR_MASK & ~PTE_COW & ~(3ULL << 6)) | PTE_AP_RW_ALL;
@@ -225,7 +258,12 @@ int uvm_cow_fault(pagetable_t pt, u64 va)
 
     void *mem = kalloc();
     if (!mem)
+    {
+        kprintf("cow: pid=%d va=0x%llx kalloc failed (ref=%u free=%llu)\n",
+                myproc() ? myproc()->pid : -1, va, (unsigned)kref_get(pa),
+                (u64)kfree_pages_count());
         return -1;
+    }
 
     u64 *src = (u64 *)P2V(pa);
     u64 *dst = (u64 *)mem;
@@ -238,6 +276,38 @@ int uvm_cow_fault(pagetable_t pt, u64 va)
     *pte = (V2P((u64)mem) & PTE_ADDR_MASK) | perm;
     arch_tlbi_vmalle1is();
     kfree((void *)P2V(pa));
+    return 0;
+}
+
+// Drop a user mapping and release the reference its page table entry holds.
+// Used when a shared-memory region is unmapped/replaced so that pages are not
+// left mapped after their last reference is gone.
+void uvm_unmap(pagetable_t pt, u64 va)
+{
+    u64 *pte = walk(pt, va, false);
+    if (!pte || !(*pte & PTE_VALID))
+        return;
+
+    u64 pa = *pte & PTE_ADDR_MASK;
+    *pte = 0;
+    arch_tlbi_vmalle1is();
+
+    if (pa < PHYSTOP)
+        kfree((void *)P2V(pa));
+}
+
+// Same as uvm_unmap(), but only if the entry maps exactly `pa`.
+int uvm_unmap_phys(pagetable_t pt, u64 va, u64 pa)
+{
+    u64 *pte = walk(pt, va, false);
+    if (!pte || !(*pte & PTE_VALID) || (*pte & PTE_ADDR_MASK) != pa)
+        return -1;
+
+    *pte = 0;
+    arch_tlbi_vmalle1is();
+
+    if (pa < PHYSTOP)
+        kfree((void *)P2V(pa));
     return 0;
 }
 

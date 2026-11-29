@@ -57,6 +57,7 @@ i64 write(int fd, const void *buf, usize len) { return syscall3(64, (u64)fd, (u6
 int open(const char *path, int flags) { return (int)syscall3(56, (u64)-100, (u64)path, (u64)flags); }
 int close(int fd) { return (int)syscall3(57, (u64)fd, 0, 0); }
 int pipe(int fds[2]) { return (int)syscall3(59, (u64)fds, 0, 0); }
+int pipe2(int fds[2], int flags) {return (int)syscall3(59, (u64)fds, flags, 0); }
 int dup2(int oldfd, int newfd) { return (int)syscall3(24, (u64)oldfd, (u64)newfd, 0); }
 int fork(void) { return (int)syscall3(220, 0, 0, 0); }
 int exec(const char *path, const char *const argv[]) { return (int)syscall3(221, (u64)path, (u64)argv, 0); }
@@ -64,6 +65,22 @@ int wait(int *status) { return (int)syscall3(260, (u64)status, 0, 0); }
 int getpid(void) { return (int)syscall3(172, 0, 0, 0); }
 int getdents(int fd, DirEntry *buf, int max) { return (int)syscall3(61, (u64)fd, (u64)buf, (u64)max); }
 int sysinfo(SysInfo *info) { return (int)syscall3(400, (u64)info, 0, 0); }
+
+int shm_create(u64 size)
+{
+    return (int)syscall1(SYS_shm_create, size);
+}
+
+int shm_destroy(int shm_id)
+{
+    return (int)syscall1(SYS_shm_destroy, (u64)shm_id);
+}
+
+void *shm_map(int shm_id)
+{
+    i64 res = syscall1(SYS_shm_map, (u64)shm_id);
+    return (res < 0) ? (void *)-1 : (void *)res;
+}
 
 void exit(int status)
 {

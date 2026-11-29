@@ -5,7 +5,10 @@
 typedef struct
 {
     bool valid;
+    bool dirty;
     u32 first_cluster;
+    u32 cur_cluster;
+    u32 cur_clus_idx;
     u32 size;
     u8 attr;
     char name[13];
@@ -27,4 +30,6 @@ bool fat32_open(const char *path, FatFile *out);
 bool fat32_create(const char *path, bool truncate, FatFile *out);
 isize fat32_read(const FatFile *file, void *dst, u32 offset, u32 len);
 isize fat32_write(FatFile *file, const void *src, u32 offset, u32 len);
+void fat32_close(FatFile *file);
+void fat32_flush(void);
 void fat32_list_root(void);

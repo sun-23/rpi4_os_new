@@ -291,19 +291,26 @@ bool emmc_write_blocks(u32 lba, u32 count, const void *buf)
     if (!emmc_send_cmd(cmd, addr, NULL))
         goto out;
 
+    // แก้ให้อ่านคำขนาด 32-bit จาก buf แบบไม่พึ่ง 4-byte alignment (กัน Alignment Fault เวลารับ pointer ที่ offset ไม่ลงตัวด้วย 4) และเช็กผลลัพธ์ของ INT_DATA_DONE
     for (u32 blk = 0; blk < count; blk++)
     {
         if (!emmc_wait_mask(EMMC_INTERRUPT, INT_WRITE_RDY, true, 200000))
             goto out;
         device_put_u32(EMMC_INTERRUPT, INT_WRITE_RDY);
 
-        for (u32 w = 0; w < SECTOR_SIZE / 4; w++)
+        const u8 *p = (const u8 *)buf + blk * SECTOR_SIZE;
+        for (u32 w = 0; w < SECTOR_SIZE; w += 4)
         {
-            device_put_u32(EMMC_DATA, src[blk * (SECTOR_SIZE / 4) + w]);
+            u32 word = (u32)p[w] |
+                       ((u32)p[w + 1] << 8) |
+                       ((u32)p[w + 2] << 16) |
+                       ((u32)p[w + 3] << 24);
+            device_put_u32(EMMC_DATA, word);
         }
     }
 
-    emmc_wait_mask(EMMC_INTERRUPT, INT_DATA_DONE, true, 100000);
+    if (!emmc_wait_mask(EMMC_INTERRUPT, INT_DATA_DONE, true, 200000))
+        goto out;
     device_put_u32(EMMC_INTERRUPT, 0xFFFFFFFFU);
     ok = true;
 

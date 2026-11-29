@@ -7,9 +7,10 @@
 #include "xhci.h"
 #include "usbhid.h"
 #include "fat32.h"
+#include "printf.h"
 
 extern void pipe_close(Pipe *pi, bool writable);
-extern isize pipe_read(Pipe *pi, u64 uva, u64 len);
+extern isize pipe_read(Pipe *pi, u64 uva, u64 len, bool nonblock);
 extern isize pipe_write(Pipe *pi, u64 uva, u64 len);
 
 static struct
@@ -79,6 +80,10 @@ void file_close(File *f)
     if (copy.type == FD_PIPE)
     {
         pipe_close(copy.pipe, copy.writable);
+    }
+    else if (copy.type == FD_FAT32 && copy.writable)
+    {
+        fat32_close(&copy.fat);
     }
 }
 
@@ -183,7 +188,7 @@ isize file_read(File *f, u64 uva, u64 len)
 
     if (f->type == FD_PIPE)
     {
-        return pipe_read(f->pipe, uva, len);
+        return pipe_read(f->pipe, uva, len, f->nonblock);
     }
 
     if (f->type == FD_FAT32)
@@ -252,8 +257,11 @@ isize file_write(File *f, u64 uva, u64 len)
             return -1;
 
         Proc *p = myproc();
-        u8 kbuf[512];
+        // u8 kbuf[512];
+        //  (ขนาด PGSIZE = 4096 ไบต์) เพื่อให้ส่งข้อมูลเข้า fat32_write() ได้ครั้งละทั้ง cluster โดยไม่ต้องซอยทีละ sector
+        char *kbuf = (char *)kalloc(); 
         usize total = 0;
+        kprintf("len=%d\n", len);
 
         while (total < len)
         {

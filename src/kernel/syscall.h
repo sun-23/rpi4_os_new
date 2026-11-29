@@ -19,6 +19,9 @@
 #define SYS_wait4 260
 #define SYS_sysinfo 400
 #define SYS_fb_info 401
+#define SYS_shm_create 402
+#define SYS_shm_map 403
+#define SYS_shm_destroy 404
 
 typedef struct
 {
