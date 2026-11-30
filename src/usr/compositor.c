@@ -480,6 +480,12 @@ static void draw_top_panel(u64 uptime_ms)
     back_rect(270, 15, 3, 3, 0xFF0284C7);      // Brush dot
     back_text(284, 7, "Paint", COL_TEXT_LIGHT);
 
+    // Launcher button: Doom
+    back_rect(386, 4, 92, 26, COL_BTN_BG);
+    back_rect(390, 8, 18, 18, 0xFF7F1D1D);     // Doom icon bg (dark red)
+    back_text(395, 10, "D", COL_TEXT_LIGHT);
+    back_text(412, 7, "Doom", COL_TEXT_LIGHT);
+
     // Save BMP button on right
     int bx = (int)fb.width - 162;
     back_rect(bx, 4, 156, 26, COL_BTN_BG);
@@ -893,6 +899,13 @@ void _start(void)
                     need_repaint = true;
                     break;
                 }
+                else if (req.opcode == WL_REQ_SPAWN)
+                {
+                    // A client (the terminal shell) asked us to launch a new
+                    // application with a fresh Wayland connection.
+                    wl_spawn_client(req.title, "DOOM");
+                    need_repaint = true;
+                }
             }
             // Pipe EOF (rn == 0) means client exited.
             // Non-blocking read with no data returns -1/EAGAIN - do NOT treat as exit.
@@ -961,6 +974,8 @@ void _start(void)
                         wl_spawn_client("wl_term.elf", "Pi Terminal (sh)");
                     else if (mx >= 258 && mx < 376)
                         wl_spawn_client("wl_paint.elf", "Wayland Paint");
+                    else if (mx >= 386 && mx < 478)
+                        wl_spawn_client("DOOM.ELF", "DOOM");
                     else if (mx >= (int)fb.width - 162 && mx < (int)fb.width - 6)
                     {
                         cursor_restore();

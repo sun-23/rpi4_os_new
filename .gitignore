@@ -1,3 +1,10 @@
 /build/kernel
 /build/usr
+/build/doom
 /tools/qemu
+
+# Doom WADs are large data files; keep them out of git.
+/third_party/doomgeneric/DOOM1.WAD
+/third_party/doomgeneric/DOOM.WAD
+*.wad
+/third_party/doomgeneric/doomgeneric/build

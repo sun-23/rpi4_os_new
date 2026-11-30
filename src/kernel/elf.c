@@ -8,7 +8,9 @@
 #include "vm.h"
 
 #define USER_STACK_TOP 0x80000000ULL
-#define USER_STACK_SIZE (4 * PGSIZE)
+// 128 KB user stack: Doom's BSP/rendering recursion and startup paths need
+// substantially more than the original 16 KB.
+#define USER_STACK_SIZE (32 * PGSIZE)
 
 int kexec(const char *path, const char *const argv[])
 {
@@ -87,7 +89,7 @@ int kexec(const char *path, const char *const argv[])
             max_va = va_end;
     }
 
-    // Map 16 KB user stack below USER_STACK_TOP
+    // Map USER_STACK_SIZE (128 KB) user stack below USER_STACK_TOP
     u64 stack_base = USER_STACK_TOP - USER_STACK_SIZE;
     for (u64 va = stack_base; va < USER_STACK_TOP; va += PGSIZE)
     {

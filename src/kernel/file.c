@@ -187,6 +187,26 @@ isize file_read(File *f, u64 uva, u64 len)
         return (isize)sizeof(ev);
     }
 
+    if (f->type == FD_KBD0)
+    {
+        KeyEvent ev;
+        if (!key_read_event(&ev, f->nonblock))
+            return 0;
+        if (len < sizeof(ev))
+            return -1;
+
+        Proc *p = myproc();
+        const u8 *src = (const u8 *)&ev;
+        for (usize i = 0; i < sizeof(ev); i++)
+        {
+            u64 pa = walkaddr_write(p->pagetable, uva + i);
+            if (!pa)
+                return -1;
+            *(u8 *)P2V(pa) = src[i];
+        }
+        return (isize)sizeof(ev);
+    }
+
     if (f->type == FD_PIPE)
     {
         return pipe_read(f->pipe, uva, len, f->nonblock);
@@ -311,4 +331,37 @@ isize file_write(File *f, u64 uva, u64 len)
     }
 
     return -1;
+}
+isize file_lseek(File *f, i64 offset, int whence)
+{
+    if (!f)
+        return -1;
+
+    // Only regular FAT32 files have a seekable byte offset. Pipes, the
+    // console, framebuffer and raw input devices are streams.
+    if (f->type != FD_FAT32 || f->is_dir)
+        return -1;
+
+    i64 base;
+    switch (whence)
+    {
+    case SEEK_SET:
+        base = 0;
+        break;
+    case SEEK_CUR:
+        base = (i64)f->off;
+        break;
+    case SEEK_END:
+        base = (i64)f->fat.size;
+        break;
+    default:
+        return -1;
+    }
+
+    i64 next = base + offset;
+    if (next < 0 || next > 0xFFFFFFFFLL)
+        return -1;
+
+    f->off = (u32)next;
+    return (isize)next;
 }

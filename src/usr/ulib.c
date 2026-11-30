@@ -62,6 +62,11 @@ void yield(void)
     syscall3(SYS_yield, 0, 0, 0);
 }
 
+i64 lseek(int fd, i64 offset, int whence)
+{
+    return syscall3(SYS_lseek, (u64)fd, (u64)offset, (u64)whence);
+}
+
 i64 read(int fd, void *buf, usize len) { return syscall3(63, (u64)fd, (u64)buf, len); }
 i64 write(int fd, const void *buf, usize len) { return syscall3(64, (u64)fd, (u64)buf, len); }
 int open(const char *path, int flags) { return (int)syscall3(56, (u64)-100, (u64)path, (u64)flags); }
@@ -162,7 +167,7 @@ static void print_uint(u64 val, int base)
     }
 }
 
-void printf(const char *fmt, ...)
+int printf(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
@@ -198,8 +203,18 @@ void printf(const char *fmt, ...)
             is_long = true;
             p++;
         }
+        if (*p == 'z')
+        {
+            is_long = true;
+            p++;
+        }
 
-        if (*p == 's')
+        if (*p == 'c')
+        {
+            char ch = (char)va_arg(ap, int);
+            write(1, &ch, 1);
+        }
+        else if (*p == 's')
         {
             const char *s = va_arg(ap, const char *);
             if (!s)
@@ -217,7 +232,7 @@ void printf(const char *fmt, ...)
                     write(1, " ", 1);
             }
         }
-        else if (*p == 'd')
+        else if (*p == 'd' || *p == 'i')
         {
             i64 v = is_long ? va_arg(ap, i64) : (i64)va_arg(ap, int);
             if (v < 0)
@@ -248,10 +263,169 @@ void printf(const char *fmt, ...)
             u64 v = is_long ? va_arg(ap, u64) : (u64)va_arg(ap, u32);
             print_uint(v, 16);
         }
+        else if (*p == 'X')
+        {
+            u64 v = is_long ? va_arg(ap, u64) : (u64)va_arg(ap, u32);
+            char buf[32];
+            const char *digits = "0123456789ABCDEF";
+            int i = 0;
+            if (v == 0) {
+                write(1, "0", 1);
+            } else {
+                while (v > 0 && i < 32) {
+                    buf[i++] = digits[v % 16];
+                    v /= 16;
+                }
+                while (i > 0)
+                    write(1, &buf[--i], 1);
+            }
+        }
+        else if (*p == 'p')
+        {
+            u64 v = (u64)va_arg(ap, void *);
+            write(1, "0x", 2);
+            print_uint(v, 16);
+        }
         else if (*p == '%')
         {
             write(1, "%", 1);
         }
     }
     va_end(ap);
+    return 0;
+}
+// ---------------------------------------------------------------------------
+// Minimal user heap over sbrk(). Blocks are 16-byte aligned so they satisfy
+// the AArch64 ABI requirements for malloc()/calloc()/realloc().
+// ---------------------------------------------------------------------------
+
+typedef struct __attribute__((aligned(16))) HeapBlock
+{
+    usize size;          // payload bytes, 16-byte aligned
+    struct HeapBlock *next;
+    usize free;
+} HeapBlock;
+
+static HeapBlock *heap_head;
+
+static usize heap_align(usize n)
+{
+    return (n + 15ULL) & ~15ULL;
+}
+
+void *malloc(usize size)
+{
+    if (size == 0)
+        size = 1;
+
+    usize need = heap_align(size);
+
+    for (HeapBlock *b = heap_head; b; b = b->next)
+    {
+        if (!b->free || b->size < need)
+            continue;
+
+        // Split when the remainder can hold a new header plus useful payload.
+        if (b->size >= need + sizeof(HeapBlock) + 16)
+        {
+            HeapBlock *nb = (HeapBlock *)((u8 *)(b + 1) + need);
+            nb->size = b->size - need - sizeof(HeapBlock);
+            nb->next = b->next;
+            nb->free = 1;
+            b->next = nb;
+            b->size = need;
+        }
+
+        b->free = 0;
+        return (void *)(b + 1);
+    }
+
+    // Extend the heap at its end.
+    usize total = sizeof(HeapBlock) + need;
+    void *base = sbrk((int)total);
+    if (base == (void *)-1)
+        return NULL;
+
+    HeapBlock *nb = (HeapBlock *)base;
+    nb->size = need;
+    nb->next = NULL;
+    nb->free = 0;
+
+    if (!heap_head)
+    {
+        heap_head = nb;
+    }
+    else
+    {
+        HeapBlock *tail = heap_head;
+        while (tail->next)
+            tail = tail->next;
+        tail->next = nb;
+    }
+
+    return (void *)(nb + 1);
+}
+
+void free(void *ptr)
+{
+    if (!ptr)
+        return;
+
+    HeapBlock *b = ((HeapBlock *)ptr) - 1;
+    b->free = 1;
+
+    // Coalesce adjacent free blocks.
+    for (HeapBlock *p = heap_head; p; p = p->next)
+    {
+        while (p->free && p->next && p->next->free)
+        {
+            p->size += sizeof(HeapBlock) + p->next->size;
+            p->next = p->next->next;
+        }
+    }
+}
+
+void *calloc(usize nmemb, usize size)
+{
+    if (nmemb != 0 && size > (usize)-1 / nmemb)
+        return NULL;
+
+    usize total = nmemb * size;
+    void *p = malloc(total);
+    if (!p)
+        return NULL;
+
+    u8 *bytes = (u8 *)p;
+    for (usize i = 0; i < total; i++)
+        bytes[i] = 0;
+
+    return p;
+}
+
+void *realloc(void *ptr, usize size)
+{
+    if (!ptr)
+        return malloc(size);
+    if (size == 0)
+    {
+        free(ptr);
+        return NULL;
+    }
+
+    HeapBlock *old = ((HeapBlock *)ptr) - 1;
+    if (old->size >= size)
+        return ptr;
+
+    void *n = malloc(size);
+    if (!n)
+        return NULL;
+
+    u8 *dst = (u8 *)n;
+    u8 *src = (u8 *)ptr;
+    usize copy = old->size < size ? old->size : size;
+    for (usize i = 0; i < copy; i++)
+        dst[i] = src[i];
+
+    free(ptr);
+    return n;
 }

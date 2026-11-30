@@ -14,7 +14,7 @@ By linking the kernel in the **higher half (`KERNBASE = 0xFFFF_0000_0000_0000`)*
 | Register | Virtual Address Range | Active When | Contents & Permissions |
 | :--- | :--- | :--- | :--- |
 | **`TTBR1_EL1`** (`kernel_pt_high`) | `0xFFFF_0000_0000_0000` – `0xFFFF_0001_0000_0000` and `0xFFFF_0006_0000_0000` – `0xFFFF_0006_0010_0000` | Always active (EL1 & EL0 traps) | Kernel `.text`/`.rodata`/`.data`/`.bss` (`0xFFFF000000080000+`), 64 KB boot stacks, `kalloc` page pool (`P2V`), VideoCore framebuffer (re-mapped `MT_NORMAL` cacheable by `fb_init()`), BCM2711 MMIO peripherals (`0xFFFF0000FC000000+`), and PCIe outbound window (`0xFFFF000600000000`) |
-| **`TTBR0_EL1`** (`p->pagetable`) | `0x0000_0000_0040_0000` – `0x0000_0000_8000_0000` | User processes (`EL0` & inside syscalls) | Per-process isolated user space: ELF `PT_LOAD` segments (`PTE_USER_RWX`), `sys_brk` heap (`PTE_USER_RW`), and 16 KB user stack below `0x8000_0000` (`PTE_USER_RW`) |
+| **`TTBR0_EL1`** (`p->pagetable`) | `0x0000_0000_0040_0000` – `0x0000_0000_8000_0000` | User processes (`EL0` & inside syscalls) | Per-process isolated user space: ELF `PT_LOAD` segments (`PTE_USER_RWX`), `sys_brk` heap (`PTE_USER_RW`), and 128 KB user stack below `0x8000_0000` (`PTE_USER_RW`) |
 | **`TTBR0_EL1`** (`kernel_pt_low`) | *(Empty table)* | Kernel-only threads (`p->pagetable == NULL`) | Unmapped low half so stray `NULL` or low-address dereferences in EL1 immediately fault |
 
 ### Linker VMA vs. LMA (`src/linker.ld`)
@@ -96,8 +96,82 @@ Physical Raspberry Pi 4B silicon routes the microSD card slot to the **EMMC2** c
 * **Kernel FAT32 Parser (`src/kernel/fat32.c`):**
   * `fat32_init()` reads LBA `0` to verify the `0x55AA` MBR signature, extracts Partition 1's starting LBA (`2048`), and parses the Volume Boot Record (`Fat32Bpb`) to compute `fat_lba` and `data_lba`.
   * `fat32_open()` converts paths like `"/INIT.ELF"` into space-padded 11-byte `8.3` uppercase names (`"INIT    ELF"`) and walks the root directory cluster chain via `next_cluster()`.
-  * `fat32_read()` skips `(offset / bytes_per_cluster)` clusters and copies arbitrary byte ranges into kernel buffers.
+  * `fat32_read()` resolves the starting cluster from the per-file cursor (`FatFile.cur_cluster` / `cur_clus_idx`), walks only the remaining FAT chain, and copies arbitrary byte ranges into kernel buffers. Whole-sector runs inside a 4 KB cluster are fetched with one multi-block `emmc_read_blocks()` command; only a mid-sector start or a final partial sector uses a 512-byte bounce buffer.
 * **Write Path (`file_write` in `file.c`, `fat32_write` in `fat32.c`):** User writes are staged into a kernel page and handed to `fat32_write()` in **4 KB (whole-cluster) units**. The earlier `sizeof(kbuf)` bug (a pointer size of 8 bytes) forced a read-modify-write for every 8 bytes and made `SCREEN.BMP` saves extremely slow; it has been replaced with `PGSIZE`-sized chunks, page-wise `walkaddr()` + `memcpy`, and proper `kfree()`. The compositor also folds the 54-byte BMP header into a 16 KB cluster-aligned buffer, so each flush starts at a 4 KB boundary and takes the full-cluster multi-block path. All FAT32 operations are serialized by `fat_lock`.
+
+### FAT32 Read-Path I/O Speedup (Doom WAD bring-up)
+
+The original read path was correct but slow for large files:
+
+1. `fat32_read_locked()` issued one `emmc_read_blocks(lba + s, 1, sec)`
+   command per 512-byte sector. A 4 KB cluster therefore took eight SDHCI
+   command/IRQ round trips.
+2. Every `fat32_read()` call started at `file->first_cluster` and followed
+   the FAT chain to `offset / bytes_per_cluster`, even when the previous read
+   had just visited that cluster. Doom's `W_Init` reads many WAD lumps in
+   increasing offset order, so this repeated the same FAT walk for each lump.
+
+The read path now has two optimizations in `src/kernel/fat32.c`.
+
+**1. Multi-sector cluster reads.** For the whole-sector part of a cluster,
+one command reads all remaining sectors:
+
+```c
+u32 avail = (fs.sectors_per_cluster - start_sec) * SECTOR_SIZE;
+u32 want  = MIN(avail, len - read_total);
+u32 whole = want / SECTOR_SIZE;
+
+if (whole)
+{
+    if (!emmc_read_blocks(lba + start_sec, whole, out + read_total))
+        return -1;
+    read_total += whole * SECTOR_SIZE;
+    start_sec += whole;
+}
+```
+
+A 4 KB cluster now uses one `CMD_READ_MULTI` instead of eight
+`CMD_READ_SINGLE` transfers. On hardware with ADMA2, the existing
+`emmc_adma_build()` descriptor chain handles the multi-block buffer; without
+ADMA2 the PIO FIFO loop drains the whole command. A mid-sector start and the
+final partial sector still go through the 512-byte `sec[SECTOR_SIZE]` bounce
+buffer, so a read never writes past the caller's `len`.
+
+**2. Per-file cluster cursor.** `FatFile` already carried `cur_cluster` and
+`cur_clus_idx`; `fat32_read_locked()` now uses them for forward reads:
+
+```c
+if (file->cur_cluster >= 2 && file->cur_cluster < 0x0FFFFFF8U &&
+    skip_clusters >= file->cur_clus_idx)
+{
+    clus = file->cur_cluster;
+    idx  = file->cur_clus_idx;
+}
+else
+{
+    clus = file->first_cluster;
+    idx  = 0;
+}
+```
+
+After the read, the cursor is advanced to the cluster containing the next
+byte. A backward `lseek()` or a read before `cur_clus_idx` falls back to
+`first_cluster`. `fat32_write()` updates the same cursor when it appends or
+fills gaps, so read-after-write remains consistent. Because the cursor is
+stored in `FatFile`, `fat32_read()` now takes `FatFile *` rather than
+`const FatFile *`; `src/kernel/file.c` and `src/kernel/elf.c` both pass
+mutable file structures.
+
+**Effect.** For a 4.2 MB WAD, this removes most per-sector command overhead
+and most repeated FAT walks. In QEMU, the Doom `doom` command to
+`I_InitGraphics` dropped from roughly 90-120 seconds to about 32-47 seconds.
+The reference `uva-os-world5` kernel achieves the same effect with FatFs plus
+a block buffer cache (`bio.c` / `buf.h`); this port applies the idea directly
+in its FAT32 layer, keeping the small FAT-sector cache for metadata.
+
+The change also speeds up `kexec()`: the ELF loader streams each `PT_LOAD`
+segment through the same `fat32_read()` path, so larger user binaries load
+with fewer SDHCI commands.
 
 ---
 
@@ -111,7 +185,7 @@ Physical Raspberry Pi 4B silicon routes the microSD card slot to the **EMMC2** c
 2. **Segment Allocation & I-Cache Coherency:** Creates a new 4-level user page table (`uvm_create()`). For every `PT_LOAD` program header:
    * Allocates 4 KB pages via `kalloc()` and maps them at `ph.vaddr` with `PTE_USER_RWX` (`AP = EL1/EL0 RW`, `nG = 1`, Inner-Shareable Normal WB-WA).
    * Streams `ph.filesz` bytes from FAT32 into `P2V(walkaddr(new_pt, cur_va))` and calls `arch_sync_icache(dst, chunk)` (`dc civac` + `dsb ish` + `ic ivau` + `dsb ish` + `isb`) so the Cortex-A72 instruction cache sees the newly written machine code.
-3. **EL0 User Stack & `argv` ABI Setup:** Maps 16 KB (`4 * PGSIZE`) below `USER_STACK_TOP` (`0x8000_0000`) with `PTE_USER_RW` (`PXN | UXN`), pushes `argv` strings and the 16-byte-aligned `argv[]` pointer array onto the top of the user stack, and configures `p->tf`:
+3. **EL0 User Stack & `argv` ABI Setup:** Maps 128 KB (`32 * PGSIZE`) below `USER_STACK_TOP` (`0x8000_0000`) with `PTE_USER_RW` (`PXN | UXN`), pushes `argv` strings and the 16-byte-aligned `argv[]` pointer array onto the top of the user stack, and configures `p->tf`:
    * `p->tf->regs[0] = argc`, `p->tf->regs[1] = sp`
    * `p->tf->sp_el0 = sp`
    * `p->tf->elr_el1 = eh.entry` (`0x0040_0000`)

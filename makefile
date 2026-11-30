@@ -1,5 +1,5 @@
 # Toolchain prefix: Homebrew (macOS) installs aarch64-elf-*, Linux distros ship aarch64-linux-gnu-*.
-CROSS   ?= "$(shell command -v aarch64-elf-gcc >/dev/null 2>&1 && echo aarch64-elf- || echo aarch64-linux-gnu-)"
+CROSS   ?= $(shell command -v aarch64-elf-gcc >/dev/null 2>&1 && echo aarch64-elf- || echo aarch64-linux-gnu-)
 
 ####### qemu 11.2.0-rc0 (or later) is required for the raspi4b machine model xhci support
 QEMU := $(CURDIR)/tools/qemu/bin/qemu-system-aarch64
@@ -28,7 +28,7 @@ LDFLAGS := -nostdlib -T $(LDSCRIPT)
 # User-space flags (EL0 programs, unaligned access allowed once MMU is active)
 USR_CFLAGS  := -Wall -Wextra -O2 -ffreestanding -nostdlib -nostartfiles \
                -mcpu=cortex-a72 -fno-pic -fno-pie -fno-stack-protector \
-               -I$(USR_DIR) -g
+               -I$(USR_DIR)/libc/include -I$(USR_DIR) -g
 USR_LDFLAGS := -nostdlib -T $(USR_DIR)/user.ld
 
 # Auto-discover all kernel .S and .c files inside src/kernel/
@@ -41,15 +41,25 @@ KERN_OBJS := $(patsubst $(KERN_DIR)/%.S,$(BUILD_DIR)/kernel/%.o,$(KERN_ASM)) \
 USR_SRCS := $(wildcard $(USR_DIR)/*.c)
 USR_BINS := $(patsubst $(USR_DIR)/%.c,$(BUILD_DIR)/usr/%,$(USR_SRCS))
 
-USR_PROGS := init sh ls cat fbdemo testmouse testcow testfat testusb compositor wl_term wl_paint
+USR_PROGS := init sh ls cat fbdemo testmouse testcow testfat testusb testlibc compositor wl_term wl_paint
 USR_ELFS  := $(addprefix $(BUILD_DIR)/usr/,$(addsuffix .elf,$(USR_PROGS)))
+
+# doomgeneric port (Steps 4-7)
+DOOM_DIR  := third_party/doomgeneric/doomgeneric
+DOOM_ELF  := $(BUILD_DIR)/usr/DOOM.ELF
+DOOM_WAD  ?= third_party/doomgeneric/DOOM1.WAD
+DOOM_SRCS := $(wildcard $(DOOM_DIR)/*.c) $(wildcard $(DOOM_DIR)/*.h)
+SD_FILES  := $(USR_ELFS) $(DOOM_ELF)
+ifneq ($(wildcard $(DOOM_WAD)),)
+SD_FILES  += $(DOOM_WAD)
+endif
 
 TARGET_ELF := $(BUILD_DIR)/kernel8.elf
 TARGET_IMG := $(BUILD_DIR)/kernel8.img
 TARGET_ASM := $(BUILD_DIR)/kernel8.asm
 SD_IMG     := $(BUILD_DIR)/sd.img
 
-.PHONY: all kernel user clean run run-gdb disasm
+.PHONY: all kernel user doom clean run run-gdb disasm
 
 all: kernel
 
@@ -80,9 +90,18 @@ $(TARGET_IMG): $(TARGET_ELF)
 # 	@mkdir -p $(dir $@)
 # 	$(CC) $(USR_CFLAGS) $(USR_LDFLAGS) $< -o $@
 
-$(BUILD_DIR)/usr/%.elf: $(USR_DIR)/%.c $(USR_DIR)/ulib.c $(USR_DIR)/wl_client.c $(USR_DIR)/user.ld
+$(BUILD_DIR)/usr/%.elf: $(USR_DIR)/%.c $(USR_DIR)/ulib.c $(USR_DIR)/libc/libc.c $(USR_DIR)/wl_client.c $(USR_DIR)/user.ld
 	@mkdir -p $(dir $@)
-	$(CC) $(USR_CFLAGS) $(USR_LDFLAGS) $< $(USR_DIR)/ulib.c $(USR_DIR)/wl_client.c -o $@
+	$(CC) $(USR_CFLAGS) $(USR_LDFLAGS) $< $(USR_DIR)/ulib.c $(USR_DIR)/libc/libc.c $(USR_DIR)/wl_client.c -o $@
+
+# Build the doomgeneric user ELF with the no-FP policy from Step 4.
+doom: $(DOOM_ELF)
+
+$(DOOM_ELF): $(DOOM_SRCS) $(DOOM_DIR)/Makefile.rpi4 $(USR_DIR)/ulib.c $(USR_DIR)/ulib.h $(USR_DIR)/libc/libc.c \
+             $(wildcard $(USR_DIR)/libc/include/*.h) $(USR_DIR)/wl_client.c \
+             $(USR_DIR)/wl_client.h $(USR_DIR)/wl_proto.h $(USR_DIR)/user.ld
+	@mkdir -p $(dir $@)
+	$(MAKE) -C $(DOOM_DIR) -f Makefile.rpi4 CC="$(CC)" OUTPUT=$(abspath $@)
 
 # To delete and re-add the USB mouse in the QEMU monitor, 
 # give the QEMU USB mouse an explicit id= on the qemu-system-aarch64 
@@ -91,9 +110,10 @@ QEMU_USB_FLAGS = -device qemu-xhci,bus=pcie.1,id=xhci,msi=off,msix=off \
                  -device usb-kbd,bus=xhci.0,id=k1 \
                  -device usb-mouse,bus=xhci.0,id=m1
 
-# Create a 64 MB FAT32 SD card image containing INIT.ELF
-$(SD_IMG): $(USR_ELFS) tools/mkfs_fat32.py
-	python3 tools/mkfs_fat32.py $@ $(USR_ELFS)
+# Create a 64 MB FAT32 SD card image containing the user ELFs and, when
+# present, DOOM.ELF + DOOM1.WAD.
+$(SD_IMG): $(SD_FILES) tools/mkfs_fat32.py
+	python3 tools/mkfs_fat32.py $@ $(SD_FILES)
 
 disasm: $(TARGET_ELF)
 	$(OBJDUMP) -d -S $< > $(TARGET_ASM)

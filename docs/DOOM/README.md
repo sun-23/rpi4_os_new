@@ -1,0 +1,168 @@
+# Porting Doomgeneric to xv6-rpi4
+
+This folder is the step-by-step port guide for
+[doomgeneric](https://github.com/ozkl/doomgeneric) on the Raspberry Pi 4B
+xv6-style OS in this repository.
+
+The recommended order is:
+
+| Step | Document | Status |
+|------|----------|--------|
+| 1 | [`01_lseek_and_raw_keyboard.md`](01_lseek_and_raw_keyboard.md) | Implemented |
+| 2 | [`02_heap_and_stack.md`](02_heap_and_stack.md) | Implemented |
+| 3 | [`03_minimal_libc.md`](03_minimal_libc.md) | Implemented |
+| 4 | [`04_fp_simd.md`](04_fp_simd.md) | Implemented (Option B, no-FP build) |
+| 5 | [`05_doomgeneric_platform.md`](05_doomgeneric_platform.md) | Implemented |
+| 6 | [`06_wad_packaging.md`](06_wad_packaging.md) | Implemented |
+| 7 | [`07_bringup.md`](07_bringup.md) | Implemented and booted in QEMU |
+
+All seven steps are in the tree now:
+
+- `SYS_lseek` (407), `file_lseek()`, and user `lseek()`
+- raw HID key press/release events and `/dev/kbd0`
+- `malloc`/`calloc`/`realloc`/`free` over `sbrk()`
+- a 128 KB user stack
+- a minimal libc (`FILE`/stdio, printf/scanf, string/ctype/stdlib, errno, stubs)
+  with `testlibc` as its runtime test
+- a vendored doomgeneric tree in `third_party/doomgeneric`
+- a no-FP Doom build (`-mgeneral-regs-only -DDOOM_NO_FP`)
+- `third_party/doomgeneric/doomgeneric/doomgeneric_rpi4.c` for display, input,
+  timing, and `_start`
+- `build/usr/DOOM.ELF` plus `DOOM1.WAD` packaged into `build/sd.img`
+- a compositor "Doom" panel button and a terminal `doom` command that asks the
+  compositor to spawn the game with a fresh Wayland connection
+
+The port has booted to the Doom title/menu in QEMU with the WAD loaded from
+FAT32. Keyboard input uses raw HID events directly, so key-up events and
+non-ASCII keys work.
+
+## Repository layout
+
+```text
+third_party/doomgeneric/            vendored doomgeneric source
+├── DOOM1.WAD                       local shareware WAD (ignored by git)
+└── doomgeneric/
+    ├── Makefile.rpi4               no-FP build for this OS
+    └── doomgeneric_rpi4.c          platform layer and _start
+
+src/usr/libc/                       minimal libc
+src/kernel/usbhid.c                 raw keyboard ring (/dev/kbd0)
+src/kernel/fat32.c                  FAT32 read path + multi-sector I/O
+src/usr/compositor.c                Wayland server / window manager
+src/usr/sh.c                        shell `doom` command
+```
+
+## What doomgeneric expects
+
+doomgeneric provides the Doom engine and requires the target to implement:
+
+```c
+void DG_Init(void);
+void DG_DrawFrame(void);
+void DG_SleepMs(uint32_t ms);
+uint32_t DG_GetTicksMs(void);
+int DG_GetKey(int *pressed, unsigned char *key);
+void DG_SetWindowTitle(const char *title);
+```
+
+The platform supplies `DG_ScreenBuffer`, a 640x400 (`DOOMGENERIC_RESX` x
+`DOOMGENERIC_RESY`) buffer of 32-bit pixels. Doom renders 320x200 internally
+and doomgeneric scales it 2x into that buffer.
+
+Our platform layer is `doomgeneric_rpi4.c`. Do not use the provided
+`doomgeneric_sdl.c`, `doomgeneric_xlib.c`, or `doomgeneric_linuxvt.c`; those
+depend on host operating-system APIs.
+
+## Build and run
+
+```sh
+# 1. Put the shareware WAD where the makefile expects it.
+#    Download from:
+#    https://github.com/nneonneo/universal-doom/blob/main/DOOM1.WAD
+mkdir -p third_party/doomgeneric
+curl -L -o third_party/doomgeneric/DOOM1.WAD \
+  https://raw.githubusercontent.com/nneonneo/universal-doom/main/DOOM1.WAD
+
+# 2. Build the kernel, user programs, Doom, and the SD image.
+make kernel
+make doom          # optional: builds build/usr/DOOM.ELF on its own
+make sd
+
+# 3. Boot.
+make run
+```
+
+Then launch Doom either by:
+
+- clicking the **Doom** button in the compositor panel, or
+- typing `doom` in the terminal window.
+
+Both paths start `DOOM.ELF` through the compositor so it gets its own Wayland
+connection. The shell does not `exec` Doom itself (it has closed the Wayland
+file descriptors); it sends `WL_REQ_SPAWN` to the compositor instead.
+
+## Existing OS pieces used by the port
+
+- FAT32 read/write and the 64 MB SD image, with multi-sector reads and a
+  per-file cluster cursor for large sequential loads
+- `open`, `read`, `write`, `close`, `lseek`, `mmap`, `sbrk`, `sysinfo`, `yield`
+- Wayland-style client surfaces (`wl_client.c`) and a damage-aware compositor
+- cacheable framebuffer with `SYS_fb_flush`
+- USB HID keyboard/mouse over xHCI
+- 128 KB user stack
+- user heap allocator
+- `lseek`/`SEEK_SET|CUR|END`
+- raw HID key events with key-up
+
+## I/O speedup for WAD loading
+
+The first QEMU bring-up spent most of its time in the FAT32 read path. Two
+kernel changes in `src/kernel/fat32.c` cut that down:
+
+- whole-sector parts of a cluster are read with one multi-sector
+  `emmc_read_blocks(lba, nsec, dst)` command instead of one 512-byte command
+  per sector
+- `FatFile->cur_cluster` / `cur_clus_idx` form a per-file cluster cursor used
+  by `fat32_read()`, so sequential WAD/ELF reads do not walk the FAT from the
+  first cluster on every call
+
+In QEMU, `doom` to `I_InitGraphics` dropped from roughly 90-120 seconds to
+about 32-47 seconds. See
+[`07_bringup.md#76-performance-tuning`](07_bringup.md#76-performance-tuning)
+for the code, correctness details, and remaining tuning options.
+
+## Optional work left after the first port
+
+These are not blockers for the first running port:
+
+- sound (`FEATURE_SOUND` is off)
+- mouse input (keyboard-only Doom works)
+- savegames and config writes (`remove`/`rename`/`mkdir` are still stubs)
+- networking
+- hardware-accelerated scaling or a GPU cursor
+- full FP/SIMD context switching if a future application needs floating point
+
+## Verification summary
+
+The current tree boots to the Doom menu in QEMU. The serial log shows:
+
+```text
+Doom Generic 0.1
+Z_Init: Init zone memory allocation daemon.
+zone memory: 0x5a2080, 1000000 allocated for zone
+W_Init: Init WADfiles.
+ adding DOOM1.WAD
+                            DOOM Shareware
+I_Init: Setting up machine state.
+R_Init: Init DOOM refresh daemon - ...................
+P_Init: Init Playloop state.
+I_InitGraphics: framebuffer: x_res: 640, y_res: 400 ...
+I_InitGraphics: DOOM screen size: w x h: 320 x 200
+I_InitGraphics: Auto-scaling factor: 2
+```
+
+There are no FP/SIMD traps, kernel panics, or "IWAD not found" errors. The
+shareware WAD is loaded through `fopen`/`fseek`/`fread`/`fclose` and the WAD
+lumps are read with `SYS_lseek`.
+
+See the individual step documents for exact code and verification details.

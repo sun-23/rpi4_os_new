@@ -3,6 +3,7 @@
 #include "kalloc.h"
 #include "printf.h"
 #include "spinlock.h"
+#include "string.h"
 
 typedef struct __attribute__((packed))
 {
@@ -631,7 +632,7 @@ bool fat32_open(const char *path, FatFile *out)
     return ok;
 }
 
-static isize fat32_read_locked(const FatFile *file, void *dst, u32 offset, u32 len)
+static isize fat32_read_locked(FatFile *file, void *dst, u32 offset, u32 len)
 {
     if (!fs.mounted || !file || !file->valid)
         return -1;
@@ -641,15 +642,32 @@ static isize fat32_read_locked(const FatFile *file, void *dst, u32 offset, u32 l
         len = file->size - offset;
 
     u8 *out = (u8 *)dst;
-    u32 clus = file->first_cluster;
     u32 skip_clusters = offset / fs.bytes_per_cluster;
     u32 clus_off = offset % fs.bytes_per_cluster;
+    u32 clus;
+    u32 idx;
 
-    for (u32 i = 0; i < skip_clusters; i++)
+    // Resume from the per-file cluster cursor for forward reads. Doom loads
+    // WAD lumps in increasing offset order, so this avoids walking the FAT
+    // from the first cluster for every fread().
+    if (file->cur_cluster >= 2 && file->cur_cluster < 0x0FFFFFF8U &&
+        skip_clusters >= file->cur_clus_idx)
+    {
+        clus = file->cur_cluster;
+        idx = file->cur_clus_idx;
+    }
+    else
+    {
+        clus = file->first_cluster;
+        idx = 0;
+    }
+
+    while (idx < skip_clusters)
     {
         clus = next_cluster(clus);
         if (clus < 2 || clus >= 0x0FFFFFF8U)
             return -1;
+        idx++;
     }
 
     u8 sec[SECTOR_SIZE];
@@ -661,26 +679,83 @@ static isize fat32_read_locked(const FatFile *file, void *dst, u32 offset, u32 l
         u32 start_sec = clus_off / SECTOR_SIZE;
         u32 sec_off = clus_off % SECTOR_SIZE;
 
-        for (u32 s = start_sec; s < fs.sectors_per_cluster && read_total < len; s++)
+        // If the read starts mid-sector, fetch that sector separately.
+        if (sec_off != 0 && start_sec < fs.sectors_per_cluster)
         {
-            if (!emmc_read_blocks(lba + s, 1, sec))
+            if (!emmc_read_blocks(lba + start_sec, 1, sec))
                 return -1;
             u32 chunk = SECTOR_SIZE - sec_off;
             if (chunk > len - read_total)
                 chunk = len - read_total;
-            for (u32 b = 0; b < chunk; b++)
-                out[read_total + b] = sec[sec_off + b];
+            memcpy(out + read_total, sec + sec_off, chunk);
             read_total += chunk;
-            sec_off = 0;
+            start_sec++;
         }
+
+        // Read the remaining whole sectors of this cluster in one multi-block
+        // command. This is the hot path for WAD and ELF loading.
+        while (read_total < len && start_sec < fs.sectors_per_cluster)
+        {
+            u32 avail = (fs.sectors_per_cluster - start_sec) * SECTOR_SIZE;
+            u32 want = MIN(avail, len - read_total);
+            u32 whole = want / SECTOR_SIZE;
+
+            if (whole)
+            {
+                if (!emmc_read_blocks(lba + start_sec, whole,
+                                      out + read_total))
+                    return -1;
+                read_total += whole * SECTOR_SIZE;
+                start_sec += whole;
+            }
+
+            // A final partial sector is read into a bounce buffer so we
+            // never write past the caller's length.
+            if (read_total < len && start_sec < fs.sectors_per_cluster)
+            {
+                if (!emmc_read_blocks(lba + start_sec, 1, sec))
+                    return -1;
+                u32 chunk = MIN((u32)SECTOR_SIZE, len - read_total);
+                memcpy(out + read_total, sec, chunk);
+                read_total += chunk;
+                start_sec++;
+            }
+        }
+
         clus_off = 0;
+
+        if (read_total >= len)
+            break;
+
         clus = next_cluster(clus);
+        if (clus < 2 || clus >= 0x0FFFFFF8U)
+            return -1;
+        idx++;
+    }
+
+    // Remember the cluster that contains the next byte after this read.
+    if (clus >= 2 && clus < 0x0FFFFFF8U)
+    {
+        u64 end_pos = (u64)offset + read_total;
+        u32 want_idx = (u32)(end_pos / fs.bytes_per_cluster);
+        while (idx < want_idx)
+        {
+            clus = next_cluster(clus);
+            if (clus < 2 || clus >= 0x0FFFFFF8U)
+                break;
+            idx++;
+        }
+        if (clus >= 2 && clus < 0x0FFFFFF8U)
+        {
+            file->cur_cluster = clus;
+            file->cur_clus_idx = idx;
+        }
     }
 
     return (isize)read_total;
 }
 
-isize fat32_read(const FatFile *file, void *dst, u32 offset, u32 len)
+isize fat32_read(FatFile *file, void *dst, u32 offset, u32 len)
 {
     acquire(&fat_lock);
     isize n = fat32_read_locked(file, dst, offset, len);

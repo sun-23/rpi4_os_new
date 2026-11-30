@@ -80,6 +80,18 @@ static i64 sys_read(Trapframe *tf)
     return file_read(p->ofile[fd], uva, len);
 }
 
+static i64 sys_lseek(Trapframe *tf)
+{
+    int fd = (int)tf->regs[0];
+    i64 offset = (i64)tf->regs[1];
+    int whence = (int)tf->regs[2];
+    Proc *p = myproc();
+
+    if (fd < 0 || fd >= NOFILE || !p->ofile[fd])
+        return -1;
+    return file_lseek(p->ofile[fd], offset, whence);
+}
+
 static i64 sys_brk(Trapframe *tf)
 {
     u64 new_sz = tf->regs[0];
@@ -231,6 +243,17 @@ static bool path_is_mouse0(const char *p)
     return true;
 }
 
+static bool path_is_kbd0(const char *p)
+{
+    const char *t = "/dev/kbd0";
+    for (int i = 0; t[i] || p[i]; i++)
+    {
+        if (t[i] != p[i])
+            return false;
+    }
+    return true;
+}
+
 static bool path_is_console(const char *p)
 {
     const char *t = "/dev/console";
@@ -271,6 +294,14 @@ static i64 sys_openat(Trapframe *tf)
     {
         int flags = (int)tf->regs[2];
         f->type = FD_MOUSE0;
+        f->readable = true;
+        f->writable = false;
+        f->nonblock = (flags & O_NONBLOCK) != 0;
+    }
+    else if (path_is_kbd0(path))
+    {
+        int flags = (int)tf->regs[2];
+        f->type = FD_KBD0;
         f->readable = true;
         f->writable = false;
         f->nonblock = (flags & O_NONBLOCK) != 0;
@@ -542,6 +573,9 @@ void handle_sync_c(Trapframe *tf)
             break;
         case SYS_write:
             ret = sys_write(tf);
+            break;
+        case SYS_lseek:
+            ret = sys_lseek(tf);
             break;
         case SYS_exit:
             kthread_exit((int)tf->regs[0]);

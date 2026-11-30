@@ -230,6 +230,7 @@ In `src/kernel/syscall.c` (`handle_sync_c`), handle EL0 Data Aborts (`ec == 0x24
    * `fat32_write()` walks the cluster chain to `offset / bytes_per_cluster`, dynamically allocating clusters as the file grows.
    * Partial-sector writes (`sec_off != 0` or `chunk < 512`) perform a read-modify-write on the 512-byte sector; full 512-byte writes overwrite the sector directly.
    * After writing, `file->size` is updated if `offset + written > file->size`, and `sync_dir_entry()` persists `fst_clus_hi`, `fst_clus_lo`, and `file_size` to disk.
+   * `fat32_write()` updates the same `cur_cluster` / `cur_clus_idx` cursor used by the read path. This keeps read-after-write sequential without re-walking the FAT from `first_cluster`, matching the read-path speedup described in Lab 4.
 
 ### 3.2 Step-by-Step Code Implementation
 
@@ -239,7 +240,10 @@ In `src/kernel/fat32.h`:
 typedef struct
 {
     bool valid;
+    bool dirty;
     u32 first_cluster;
+    u32 cur_cluster;      // per-file FAT cursor (read and write)
+    u32 cur_clus_idx;     // cluster index of cur_cluster
     u32 size;
     u8 attr;
     char name[13];

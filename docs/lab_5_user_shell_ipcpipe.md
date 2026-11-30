@@ -212,7 +212,7 @@ In Lab 4, `SYS_read` and `SYS_write` talked directly to PL011 UART0. Lab 5 intro
 | :--- | :--- | :--- | :--- |
 | `FD_CONSOLE` | PL011 UART0 (`P2V(0xFE201000)`) | Yields via `yield()` while `UART0_FR` RXFE (`bit 4`) is set, then reads 1 byte into `P2V(walkaddr(...))` | Translates user bytes via `P2V(walkaddr(...))` and transmits via `uart_putc()` |
 | `FD_PIPE` | Kernel `Pipe` ring buffer | Delegates to `pipe_read()` (sleeps when empty while writers exist) | Delegates to `pipe_write()` (sleeps when full while readers exist) |
-| `FD_FAT32` | `FatFile` + `u32 off` cursor | Streams `PGSIZE` chunks via `fat32_read()` into user pages and advances `f->off` (rejects `is_dir`) | Returns `-1` (read-only mount) |
+| `FD_FAT32` | `FatFile` + `u32 off` cursor | Streams `PGSIZE` chunks via `fat32_read()` into user pages and advances `f->off` (rejects `is_dir`). `fat32_read()` reads whole sectors of a 4 KB cluster with one multi-block SDHCI command and resumes forward reads from the `FatFile` cluster cursor (`cur_cluster` / `cur_clus_idx`). | Returns `-1` (read-only mount; Lab 7 Option C adds the write path) |
 
 ### Reference Counting Across `fork()`, `dup3()`, and `exit()`
 * **Standard I/O Setup (`console_init_stdio()`):** Before PID 1 executes `/INIT.ELF`, `fd 0` (readable), `fd 1` (writable), and `fd 2` (writable) are bound to `FD_CONSOLE` entries.

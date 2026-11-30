@@ -11,6 +11,7 @@ enum
     WL_REQ_CREATE_SURFACE = 1, // a=w, b=h, c=shm_id, title
     WL_REQ_COMMIT = 2,         // a=x, b=y, c=w, d=h (damage rect)
     WL_REQ_DESTROY = 3,
+    WL_REQ_SPAWN = 4,          // title=ELF to execute in a new client slot
 };
 
 // Compositor -> Client Events

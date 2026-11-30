@@ -5,6 +5,7 @@
 
 #define KBD_BUF_SIZE 128
 #define MOUSE_BUF_SIZE 64
+#define KEY_BUF_SIZE 128
 
 static struct
 {
@@ -14,6 +15,15 @@ static struct
     u32 w;
     u8 prev_keys[6];
 } kbd_rx;
+
+static struct
+{
+    Spinlock lock;
+    KeyEvent buf[KEY_BUF_SIZE];
+    u32 r;
+    u32 w;
+    u8 prev_mods;
+} key_rx;
 
 static struct
 {
@@ -44,6 +54,7 @@ void usbhid_init(void)
 {
     initlock(&kbd_rx.lock, "kbd_rx");
     initlock(&mouse_rx.lock, "mouse_rx");
+    initlock(&key_rx.lock, "key_rx");
 }
 
 int console_try_getc(void){
@@ -106,6 +117,38 @@ bool mouse_read_event(MouseEvent *out, bool nonblock)
     return true;
 }
 
+// Caller must hold key_rx.lock.
+static void key_push_locked(u8 usage, u8 pressed, u8 modifiers)
+{
+    if ((key_rx.w - key_rx.r) < KEY_BUF_SIZE)
+    {
+        KeyEvent *ev = &key_rx.buf[key_rx.w % KEY_BUF_SIZE];
+        ev->usage = usage;
+        ev->pressed = pressed;
+        ev->modifiers = modifiers;
+        key_rx.w++;
+        wakeup(&key_rx);
+    }
+}
+
+bool key_read_event(KeyEvent *out, bool nonblock)
+{
+    acquire(&key_rx.lock);
+    while (key_rx.r == key_rx.w)
+    {
+        if (nonblock || myproc()->killed)
+        {
+            release(&key_rx.lock);
+            return false;
+        }
+        sleep(&key_rx, &key_rx.lock);
+    }
+    *out = key_rx.buf[key_rx.r % KEY_BUF_SIZE];
+    key_rx.r++;
+    release(&key_rx.lock);
+    return true;
+}
+
 /*Avoids Recursive Spinlock Panic: Calling console_push_char(ch) directly inside usbhid_handle_report() 
 while kbd_rx.lock is already held would deadlock/panic on acquire(&kbd_rx.lock). 
 Splitting kbd_push_locked(char c) keeps prev_keys and the ring buffer atomic under 
@@ -121,24 +164,69 @@ void usbhid_handle_report(UsbHidDevice *dev, const u8 *data, u32 len)
         bool shift = (mod & ((1U << 1) | (1U << 5))) != 0;
         bool ctrl = (mod & ((1U << 0) | (1U << 4))) != 0;
 
+        // Boot keyboard modifier bits map to HID usages 0xE0..0xE7.
+        static const u8 mod_usage[8] = {
+            0xE0, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7};
+
         acquire(&kbd_rx.lock);
+        acquire(&key_rx.lock);
+
+        u8 prev[6];
+        for (int j = 0; j < 6; j++)
+            prev[j] = kbd_rx.prev_keys[j];
+
+        // Modifier press/release edges.
+        u8 changed = (u8)(mod ^ key_rx.prev_mods);
+        for (int b = 0; b < 8; b++)
+        {
+            if (changed & (1U << b))
+                key_push_locked(mod_usage[b], (u8)((mod >> b) & 1U), mod);
+        }
+        key_rx.prev_mods = mod;
+
+        // Key-up events for keys no longer present in the report.
+        for (int j = 0; j < 6; j++)
+        {
+            u8 old = prev[j];
+            if (old == 0 || old == 1)
+                continue;
+
+            bool still = false;
+            for (int i = 2; i < 8; i++)
+            {
+                if (data[i] == old)
+                {
+                    still = true;
+                    break;
+                }
+            }
+            if (!still)
+                key_push_locked(old, 0, mod);
+        }
+
+        // Key-down edges: emit raw events for every usage, and ASCII for the
+        // existing console path.
         for (int i = 2; i < 8; i++)
         {
             u8 key = data[i];
-            if (key == 0 || key >= 64)
+            if (key == 0 || key == 1)
                 continue;
 
-            // Only emit on new key-down edge (not held from previous report)
             bool was_pressed = false;
             for (int j = 0; j < 6; j++)
             {
-                if (kbd_rx.prev_keys[j] == key)
+                if (prev[j] == key)
                 {
                     was_pressed = true;
                     break;
                 }
             }
-            if (!was_pressed)
+            if (was_pressed)
+                continue;
+
+            key_push_locked(key, 1, mod);
+
+            if (key < 64)
             {
                 char ch = shift ? hid_shifted[key] : hid_unshifted[key];
                 if (ctrl && ch >= 'a' && ch <= 'z')
@@ -147,8 +235,10 @@ void usbhid_handle_report(UsbHidDevice *dev, const u8 *data, u32 len)
                     kbd_push_locked(ch);
             }
         }
+
         for (int j = 0; j < 6; j++)
             kbd_rx.prev_keys[j] = data[2 + j];
+        release(&key_rx.lock);
         release(&kbd_rx.lock);
     }
     else if (dev->protocol == 2 && len >= 3) // HID Boot Mouse

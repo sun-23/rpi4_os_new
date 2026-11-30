@@ -14,6 +14,10 @@
 #define O_CREAT 0x040
 #define O_TRUNC 0x200
 
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
+
 typedef enum
 {
     FD_NONE = 0,
@@ -22,6 +26,7 @@ typedef enum
     FD_FAT32,
     FD_FB0,
     FD_MOUSE0,
+    FD_KBD0,
 } FileType;
 
 typedef struct pipe Pipe;
@@ -45,5 +50,6 @@ File *file_dup(File *f);
 void file_close(File *f);
 isize file_read(File *f, u64 uva, u64 len);
 isize file_write(File *f, u64 uva, u64 len);
+isize file_lseek(File *f, i64 offset, int whence);
 int fd_alloc(File *f);
 void console_init_stdio(void);

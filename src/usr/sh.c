@@ -1,7 +1,53 @@
 #include "ulib.h"
+#include "wl_proto.h"
 
 #define MAXARGS 16
 #define MAXLINE 128
+
+// Match "doom" / "DOOM" / "doom.elf" without relying on strcasecmp.
+static bool is_doom_cmd(const char *cmd)
+{
+    static const char name[] = "doom";
+    for (int i = 0; i < 4; i++)
+    {
+        char c = cmd[i];
+        if (c >= 'A' && c <= 'Z')
+            c = (char)(c - 'A' + 'a');
+        if (c != name[i])
+            return false;
+    }
+    if (cmd[4] == '\0')
+        return true;
+    if (cmd[4] != '.')
+        return false;
+    char ext[4] = {0};
+    for (int i = 0; i < 3; i++)
+    {
+        char c = cmd[5 + i];
+        if (c >= 'A' && c <= 'Z')
+            c = (char)(c - 'A' + 'a');
+        ext[i] = c;
+    }
+    return cmd[8] == '\0' && ext[0] == 'e' && ext[1] == 'l' && ext[2] == 'f';
+}
+
+// Ask the compositor to start DOOM.ELF as a new Wayland client. The shell
+// runs inside wl_term and inherits fd 3 (server->client) and fd 4
+// (client->server) from it.
+static bool spawn_doom(void)
+{
+    WlMsg req;
+    req.opcode = WL_REQ_SPAWN;
+    req.surface_id = 0;
+    req.a = req.b = req.c = req.d = 0;
+    const char *elf = "DOOM.ELF";
+    int i = 0;
+    for (; i < 23 && elf[i]; i++)
+        req.title[i] = elf[i];
+    req.title[i] = '\0';
+
+    return write(4, &req, sizeof(req)) == (i64)sizeof(req);
+}
 
 static int readline(char *buf, int max)
 {
@@ -157,9 +203,17 @@ static void run_cmd(char *line)
     if (argc == 0)
         return;
 
+    if (is_doom_cmd(argv[0]))
+    {
+        if (spawn_doom())
+            printf("sh: launching DOOM...\n");
+        else
+            printf("sh: DOOM needs the Wayland compositor\n");
+        return;
+    }
     if (strcmp(argv[0], "help") == 0)
     {
-        printf("Built-ins: help, echo, ps, mem, exit | External: ls, cat <file> | Pipes: cmd1 | cmd2 | Bg: &\n");
+        printf("Built-ins: help, echo, ps, mem, doom, exit | External: ls, cat <file> | Pipes: cmd1 | cmd2 | Bg: &\n");
         return;
     }
     if (strcmp(argv[0], "echo") == 0)

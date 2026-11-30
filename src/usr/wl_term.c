@@ -99,8 +99,8 @@ void _start(void)
         close(to_sh[1]);
         close(from_sh[0]);
         close(from_sh[1]);
-        close(3);
-        close(4);
+        // Keep the Wayland fds (3 in, 4 out) open so the shell can forward
+        // WL_REQ_SPAWN to the compositor for apps such as DOOM.ELF.
         const char *argv[] = {"sh.elf", 0};
         exec("sh.elf", argv);
         write(1, "wl_term: exec sh.elf failed\n", 28);

@@ -1,12 +1,19 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 
 typedef unsigned char u8;
 typedef unsigned int u32;
 typedef unsigned long long u64;
 typedef long long i64;
-typedef unsigned long long usize;
+// Matches the compiler's LP64 size_t (unsigned long) so the libc headers and
+// ulib.h can be included together without conflicting prototypes.
+typedef unsigned long usize;
+
+#ifndef NULL
+#define NULL ((void *)0)
+#endif
 
 #define O_RDONLY 0x000
 #define O_WRONLY 0x001
@@ -40,6 +47,11 @@ typedef unsigned long long usize;
 #define SYS_shm_destroy 404
 #define SYS_fb_flush 405
 #define SYS_yield 406
+#define SYS_lseek 407
+
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
 
 typedef struct
 {
@@ -76,6 +88,7 @@ int fb_info(FbInfo *info);
 void *mmap(void *addr, usize length, int prot, int flags, int fd, u64 offset);
 int fb_flush(int x, int y, int w, int h);
 void yield(void);
+i64 lseek(int fd, i64 offset, int whence);
 
 i64 read(int fd, void *buf, usize len);
 i64 write(int fd, const void *buf, usize len);
@@ -92,6 +105,10 @@ int getpid(void);
 int getdents(int fd, DirEntry *buf, int max);
 int sysinfo(SysInfo *info);
 void *sbrk(int incr);
+void *malloc(usize size);
+void *calloc(usize nmemb, usize size);
+void *realloc(void *ptr, usize size);
+void free(void *ptr);
 int shm_create(u64 size);
 void *shm_map(int shm_id);
 int shm_destroy(int shm_id);
@@ -99,4 +116,4 @@ int shm_destroy(int shm_id);
 usize strlen(const char *s);
 int strcmp(const char *s1, const char *s2);
 char *strcpy(char *dst, const char *src);
-void printf(const char *fmt, ...);
+int printf(const char *fmt, ...);

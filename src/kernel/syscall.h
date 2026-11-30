@@ -24,6 +24,7 @@
 #define SYS_shm_destroy 404
 #define SYS_fb_flush 405
 #define SYS_yield 406
+#define SYS_lseek 407
 
 typedef struct
 {
