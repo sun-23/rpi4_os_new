@@ -92,6 +92,27 @@ void kvm_remap_nocache(u64 pa, u64 size)
     arch_tlbi_vmalle1is();
 }
 
+// Re-map a physical range as Normal Cacheable. Used for the framebuffer so
+// the CPU can write pixels through the cache and clean only the dirty rect
+// with dc cvac before VideoCore scanout.
+void kvm_remap_ram(u64 pa, u64 size)
+{
+    u64 start = PGROUNDDOWN(pa);
+    u64 end = PGROUNDUP(pa + size);
+    u64 len = end - start;
+
+    // Drop stale lines from the previous non-cacheable mapping.
+    u64 ctr;
+    asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    u64 dline = 4ULL << ((ctr >> 16) & 0xF);
+    for (u64 a = P2V(start) & ~(dline - 1); a < P2V(end); a += dline)
+        asm volatile("dc civac, %0" : : "r"(a) : "memory");
+    arch_dsb_sy();
+
+    mappages(kernel_pt_high, P2V(start), len, start, PTE_KERN_RAM);
+    arch_tlbi_vmalle1is();
+}
+
 void kvm_init(void)
 {
     kernel_pt_high = (pagetable_t)kalloc();

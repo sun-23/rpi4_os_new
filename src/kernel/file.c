@@ -8,6 +8,7 @@
 #include "usbhid.h"
 #include "fat32.h"
 #include "printf.h"
+#include "string.h"
 
 extern void pipe_close(Pipe *pi, bool writable);
 extern isize pipe_read(Pipe *pi, u64 uva, u64 len, bool nonblock);
@@ -257,35 +258,55 @@ isize file_write(File *f, u64 uva, u64 len)
             return -1;
 
         Proc *p = myproc();
-        // u8 kbuf[512];
-        //  (ขนาด PGSIZE = 4096 ไบต์) เพื่อให้ส่งข้อมูลเข้า fat32_write() ได้ครั้งละทั้ง cluster โดยไม่ต้องซอยทีละ sector
-        char *kbuf = (char *)kalloc(); 
+        // Copy one page per call so fat32_write() sees whole 4 KB clusters
+        // and uses its multi-block fast path instead of a read-modify-write
+        // for every sector.
+        char *kbuf = (char *)kalloc();
+        if (!kbuf)
+            return -1;
         usize total = 0;
-        kprintf("len=%d\n", len);
 
         while (total < len)
         {
             usize chunk = len - total;
-            if (chunk > sizeof(kbuf))
-                chunk = sizeof(kbuf);
+            if (chunk > PGSIZE)
+                chunk = PGSIZE;
 
-            for (usize i = 0; i < chunk; i++)
+            // Resolve one translation per page and memcpy the rest.
+            usize copied = 0;
+            while (copied < chunk)
             {
-                u64 pa = walkaddr(p->pagetable, uva + total + i);
+                u64 va = uva + total + copied;
+                u64 pa = walkaddr(p->pagetable, va);
                 if (!pa)
+                {
+                    kfree(kbuf);
                     return total > 0 ? (isize)total : -1;
-                kbuf[i] = *(u8 *)P2V(pa);
+                }
+
+                usize n = chunk - copied;
+                usize page_left = PGSIZE - (va & (PGSIZE - 1));
+                if (n > page_left)
+                    n = page_left;
+
+                memcpy(kbuf + copied, (void *)P2V(pa), n);
+                copied += n;
             }
 
             isize n = fat32_write(&f->fat, kbuf, f->off, (u32)chunk);
             if (n <= 0)
+            {
+                kfree(kbuf);
                 return total > 0 ? (isize)total : -1;
+            }
 
             f->off += (u32)n;
             total += (usize)n;
             if ((usize)n < chunk)
                 break;
         }
+
+        kfree(kbuf);
         return (isize)total;
     }
 

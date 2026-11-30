@@ -58,7 +58,7 @@ AArch64 Stage 1 translation is configured with a 48-bit virtual address space (`
 | Physical Address Range | Size | Kernel Virtual Address (`TTBR1_EL1`) | MAIR Attribute | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
 | `0x00000000 .. 0x3AFFFFFF` | 944 MB | `0xFFFF000000000000 .. 0xFFFF00003AFFFFFF` | `MT_NORMAL` (`0xFF`) | Kernel image, stacks, `kalloc()` pool (`< PHYSTOP`) |
-| `0x3B000000 .. 0x3FFFFFFF` | 80 MB | `0xFFFF00003B000000 .. 0xFFFF00003FFFFFFF` | `MT_NORMAL_NC` (`0x44`) | VideoCore VI GPU split & `/dev/fb0` scanout buffer |
+| `0x3B000000 .. 0x3FFFFFFF` | 80 MB | `0xFFFF00003B000000 .. 0xFFFF00003FFFFFFF` | `MT_NORMAL_NC` (`0x44`), framebuffer re-mapped `MT_NORMAL` by `fb_init()` | VideoCore VI GPU split & `/dev/fb0` scanout buffer (cacheable + `SYS_fb_flush`) |
 | `0xFC000000 .. 0xFFFFFFFF` | 64 MB | `0xFFFF0000FC000000 .. 0xFFFF0000FFFFFFFF` | `MT_DEVICE_nGnRnE` (`0x00`) | BCM2711 peripherals, PL011 UART0, GIC-400, PCIe RC (`0xFD500000`) |
 | `0x600000000 .. 0x6000FFFFF` | 1 MB | `0xFFFF000600000000 .. 0xFFFF0006000FFFFF` | `MT_DEVICE_nGnRnE` (`0x00`) | PCIe Outbound Window 0 $\rightarrow$ xHCI `BAR0` (`0xC0000000`) |
 
@@ -134,7 +134,7 @@ For each connected and enabled port, the driver executes the full xHCI slot & US
 
 `xhci_poll()` drains completed transfers from the Event Ring without blocking:
 
-* **Synchronization:** Acquires `xhci.lock` (`acquire()` calls `push_off()`, masking local CPU IRQs) so concurrent calls from CPU 0's timer interrupt (`handle_irq_c`) and EL0 `read()` syscalls (`file_read`) never race on `xhci.evt_deq` or `dev->intr_ring`.
+* **Synchronization:** Acquires `xhci.lock` (`acquire()` calls `push_off()`, masking local CPU IRQs) so concurrent calls from the PCIe INTA/MSI IRQ handler (`handle_irq_c` for INTID 175/180) and EL0 `read()` syscalls (`file_read`) never race on `xhci.evt_deq` or `dev->intr_ring`.
 * **Ring Wrap & ERDP Update:** Checks `(ev->control & TRB_CYCLE) == xhci.evt_ccs`, increments `evt_deq` (wrapping at `XHCI_RING_TRBS = 64` and toggling `evt_ccs`), and writes `V2P(&evt_ring[evt_deq]) | (1ULL << 3)` to `ERDP` (`ir0 + 0x18`) to clear the Event Handler Busy (`EHB`) flag.
 * **Report Dispatch & Re-arming:** On `TRB_TYPE_TRANSFER_EVT`, invokes `usbhid_handle_report(dev, dev->intr_buf, xfer_len)`, immediately enqueues the next `TRB_TYPE_NORMAL` TRB onto `dev->intr_ring`, and rings `dev->slot_id` doorbell `dev->intr_ep_num`.
 
@@ -157,7 +157,7 @@ For each connected and enabled port, the driver executes the full xHCI slot & US
 | :--- | :--- | :--- | :--- |
 | `/dev/mouse0` | `FD_MOUSE0` | `O_RDONLY` | Calls `xhci_poll()` and copies `sizeof(MouseEvent)` (4 bytes) to user space if available; returns `0` immediately when empty (inherently non-blocking). |
 | `/dev/console` | `FD_CONSOLE` | `O_RDONLY \| O_NONBLOCK` (`0x800`) | Polls `xhci_poll()`, checks `console_try_getc()` (USB keyboard) and PL011 UART0 (`0xFE201018` RXFE bit 4). Returns `1` byte if ready; returns `0` immediately if `f->nonblock == true`, otherwise calls `yield()`. |
-| `/dev/fb0` | `FD_FB0` | `O_RDONLY` | Used with `fb_info(&info)` (`SYS_fb_info = 401`) and `mmap(0, info.size, PROT_READ \| PROT_WRITE, MAP_SHARED, fd, 0)` (`SYS_mmap = 222`) to map the physical framebuffer at user VA `0x40000000` with `PTE_USER_DMA`. |
+| `/dev/fb0` | `FD_FB0` | `O_RDONLY` | Used with `fb_info(&info)` (`SYS_fb_info = 401`) and `mmap(0, info.size, PROT_READ \| PROT_WRITE, MAP_SHARED, fd, 0)` (`SYS_mmap = 222`) to map the physical framebuffer at user VA `0x40000000` with cacheable `PTE_USER_RW`. After composing, call `fb_flush(x, y, w, h)` (`SYS_fb_flush = 405`) to clean the dirty rectangle. |
 
 ---
 
@@ -184,9 +184,27 @@ Three critical hardware and concurrency issues were diagnosed and resolved durin
 ### Bug 2: Unresponsive HID Mouse & Dropped Interrupt Reports
 * **Symptom:** After enumeration, moving the mouse produced no events in `/dev/mouse0`.
 * **Root Cause:** HID boot mice require `SET_IDLE(0)` (`bRequest = 10`) after `SET_PROTOCOL(0)` to emit movement reports reliably, and polling `xhci_poll()` solely inside `file_read()` risked missing events during framebuffer rendering.
-* **Resolution:** Added `SET_IDLE(0)` in `xhci_setup_hid_device()`, aligned Interrupt IN TRB lengths to `dev->intr_mps`, protected `xhci_poll()` with `xhci.lock`, and invoked `xhci_poll()` inside CPU 0's timer interrupt (`handle_irq_c`).
+* **Resolution:** Added `SET_IDLE(0)` in `xhci_setup_hid_device()`, aligned Interrupt IN TRB lengths to `dev->intr_mps`, protected `xhci_poll()` with `xhci.lock`, and invoked `xhci_poll()` from the PCIe INTA/MSI IRQ path in `handle_irq_c()` (INTID 175 for INTA, 180 for MSI) before `GICC_EOIR`.
 
 ### Bug 3: AArch64 `RESTORE_REGS` IRQ Preemption Race (`BAD SP` / `Data Abort`)
 * **Symptom:** Under concurrent mouse/keyboard syscalls and SMP timer interrupts, processes panicked with `ESR_EL1 = 0x96000007` (Level 3 Translation Fault) or `ESR_EL1 = 0x2000000` at `ELR_EL1 = 0xffff000000082154`–`0x82158` inside `RESTORE_REGS` (`vectors.S`), or `BAD SP on pid=4: context.sp=0xffff00003b0286f0` in `scheduler()`.
 * **Root Cause:** `handle_sync_c()` and `forkret()` unmasked IRQs (`arch_enable_irq()`) for preemptible syscalls and new child threads, then returned to `RESTORE_REGS` with `DAIF.I = 0`. When a timer IRQ fired mid-way through `RESTORE_REGS`—after `ELR_EL1` and `SPSR_EL1` had already been loaded with EL0 return state, or while registers were half-restored—the nested `irq_el1h` handler saved and context-switched a corrupted kernel stack frame.
 * **Resolution:** Added `msr daifset, #0x2` as the very first instruction of the `RESTORE_REGS` macro in `src/kernel/vectors.S`. Keeping `DAIF.I` masked throughout `RESTORE_REGS` guarantees atomic restoration of `SP_EL0`, `ELR_EL1`, `SPSR_EL1`, and `x0..x30`, with `eret` atomically re-enabling EL0 interrupts from `SPSR_EL1`.
+---
+
+## 8. Current Real-Hardware Hardening (Beyond the Original Bring-Up)
+
+The tree now follows the same hardware sequences Circle uses on a physical Raspberry Pi 4B:
+
+* **PCIe inbound/outbound windows:** The outbound window maps CPU `0x6_0000_0000` → PCIe `0xC0000000` for VL805 BAR0. The inbound window is `RC_BAR2_CONFIG_LO = 0x11` (4 GB at PCIe address 0), which is the DMA aperture used by the VL805 for DCBAA, rings, and transfer buffers. The incorrect BAR1 UBUS remap write was removed.
+* **VL805 firmware reset order:** The VideoCore mailbox reset (`PROPTAG_NOTIFY_XHCI_RESET`) is issued **before** assigning BAR0 and enabling bus mastering, because the reset can clear endpoint configuration. QEMU devices (`VID=0x1b36`) skip this step.
+* **Root Complex setup:** The RC must report `PCIE_PORT` (bit 7 of `PCIE_MISC_PCIE_STATUS`). The driver also sets the PCIe-to-PCIe bridge class code `0x060400`, inbound BAR2 little-endian mode, and Gen2 link training.
+* **Interrupts:** The xHCI path now uses legacy **INTA** (GIC SPI 143 / INTID 175), matching Circle. Endpoint MSI is explicitly disabled and `PCI_INTERRUPT_PIN` is forced to 1. This avoids placing the BCM2711 MSI target inside the 4 GB inbound window.
+* **GIC trigger mode:** `gic_init_distributor()` now writes `GICD_ICFGR` for every implemented interrupt and selects **level-sensitive** mode for all of them, as Circle does. If PCIe INTA is left edge-triggered, the first mouse click/report can consume the only edge and later reports are never delivered.
+* **Interrupt acknowledgement:** `xhci_ack_interrupts()` reads `USBSTS` and writes back **all set bits** (`status | EINT`), not just `EINT`. `PCD`, `HSE`, `HCE`, and the other RW1C sources also keep the level-triggered INTA asserted if left set.
+* **Event-ring race:** `xhci_poll()` processes events, acknowledges, then re-checks the event ring before returning. A mouse click generates press and release reports back-to-back; if the release event lands after the drain but before the ACK, clearing `EINT` without processing it strands the TRB and leaves the interrupt endpoint unarmed.
+* **Port reset timing:** After `PORTSC.PR` clears, the driver waits for USB3 link state U0 (when applicable) and delays **100 ms** before Enable Slot / Address Device, so real devices have time to settle.
+* **xHCI endpoints:** Interrupt endpoint `bInterval` uses the xHCI encoding (HS/SS: `bInterval - 1`; FS/LS: 125 µs units), and `Max ESIT Payload` is populated. Scratchpad array allocation scales with `HCSPARAMS2` instead of assuming one 4 KB page.
+* **Control-transfer validation:** `GET_DESCRIPTOR(Config)`, `SET_CONFIGURATION`, `SET_PROTOCOL`, and `SET_IDLE` failures are logged instead of silently ignored.
+* **eMMC:** Runtime EMMC2/EMMC base selection, SD Bus Power + 3.3 V enable, Host Control 2 clear, firmware mailbox clock query with correct divider calculation, ADMA2 with PIO fallback, and a FAT32 filesystem lock shared by all readers/writers.
+* **Display:** The framebuffer is re-mapped cacheable and published with `SYS_fb_flush`; the compositor uses damage rectangles, cursor-only repaint, and `yield()` when idle. See `docs/lab_6_partA_userspace_framebuffer.md`.

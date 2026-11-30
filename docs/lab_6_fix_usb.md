@@ -104,3 +104,19 @@ Masked IRQs atomically at the entry of `RESTORE_REGS` so `Trapframe` restoration
 | **Trap Return (`vectors.S`)** | Timer IRQ preempted `RESTORE_REGS` after `arch_enable_irq()` in `handle_sync_c()` / `forkret()`
 
  | Added `msr daifset, #0x2` at the start of `RESTORE_REGS` so `eret` restores `DAIF` atomically |
+---
+
+## Later Hardening (Current Tree)
+
+The original bring-up used BCM2711 MSI for xHCI. The current driver instead follows Circle's Pi 4 path:
+
+* Legacy **INTA** is used (GIC SPI 143 / INTID 175); endpoint MSI is explicitly disabled and `PCI_INTERRUPT_PIN` is forced to 1. This avoids placing the BCM2711 MSI target inside the 4 GB inbound DMA window.
+* The VideoCore VL805 firmware reset (`0x00030058`) runs **before** BAR0 assignment, because the reset can clear endpoint configuration.
+* The RC is checked for Root Complex mode, the PCIe-to-PCIe class code is set, inbound BAR2 is set to little-endian, and the link is trained at Gen2.
+* Port reset now waits for `PR` to clear, waits for USB3 link state U0, and delays 100 ms before addressing the device.
+* xHCI interrupt endpoint intervals use the correct encoding, scratchpad allocation scales with `HCSPARAMS2`, and control-transfer failures are logged.
+* The GIC distributor now sets every implemented interrupt to **level-sensitive** (`GICD_ICFGR = 0`). The Pi 4 PCIe INTA is level-triggered; leaving the GIC reset value edge-triggered can make the first click/report consume the only edge and freeze the mouse.
+* `xhci_ack_interrupts()` writes back all set `USBSTS` bits (`PCD`, `HSE`, `HCE`, `EINT`, ...), not only `EINT`, because any enabled set bit keeps the level-triggered INTA asserted.
+* `xhci_poll()` re-checks the event ring after acknowledging, closing the press/release race that could otherwise strand the release TRB and leave the interrupt endpoint unarmed.
+
+See `docs/lab_6_partB_Pcie_xhci_usb_stack.md` section 8 for the full list.

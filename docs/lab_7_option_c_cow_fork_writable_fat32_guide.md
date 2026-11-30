@@ -393,3 +393,12 @@ $ ls
 ...
 LAB7.TXT  (12288 bytes)
 ```
+---
+
+## Current Write-Path and Concurrency Notes
+
+The writable FAT32 path in this tree has two additional fixes:
+
+1. **4 KB staging in `file_write()`:** The original code compared the chunk size against `sizeof(kbuf)`, where `kbuf` is a `char *`. That is 8 bytes, so every `write()` became a sequence of 8-byte FAT read-modify-write operations (and leaked the staging page). `file_write()` now stages up to `PGSIZE` bytes, resolves one user translation per page with `walkaddr()`, copies with `memcpy()`, frees the page, and lets `fat32_write()` take its full-cluster multi-block fast path.
+2. **Cluster-aligned BMP output:** `compositor.c` folds the 54-byte BMP header into a 16 KB buffer and flushes only at 16 KB boundaries, so every write into FAT32 starts on a 4 KB cluster boundary. This removes the partial-sector read-modify-write that occurred with 28,800-byte chunks.
+3. **Filesystem serialization:** `fat32.c` now has a global `fat_lock` around every public FAT32 operation (`fat32_open`, `fat32_create`, `fat32_read`, `fat32_write`, `fat32_close`, `fat32_flush`, directory scans). `emmc_lock` alone only serialized block transfers; it did not protect the single global FAT-sector cache and allocation hint. Concurrent `SCREEN.BMP` writes and shell/`kexec` reads could evict each other's cached FAT sector and corrupt file chains. The lock is released between 4 KB chunks, so other processes still make progress.

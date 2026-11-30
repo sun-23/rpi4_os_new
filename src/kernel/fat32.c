@@ -2,6 +2,7 @@
 #include "fat32.h"
 #include "kalloc.h"
 #include "printf.h"
+#include "spinlock.h"
 
 typedef struct __attribute__((packed))
 {
@@ -66,6 +67,13 @@ static struct
 static u8 num_fats = 2;
 static u32 next_free_hint = 2;
 
+// FAT32 keeps one global sector cache and allocation hint, so every logical
+// filesystem operation must be serialized. Block-level emmc_lock is not
+// enough: a concurrent read could evict the FAT sector another call is using.
+static Spinlock fat_lock;
+
+static bool fat32_open_locked(const char *path, FatFile *out);
+
 // 1-Sector Write-Back Cache สำหรับตาราง FAT (ลดการอ่าน/เขียนซ้ำซ้อน)
 static struct
 {
@@ -80,7 +88,7 @@ static u32 cluster_to_lba(u32 cluster)
     return fs.data_lba + (cluster - 2) * fs.sectors_per_cluster;
 }
 
-void fat32_flush(void)
+static void fat32_flush_locked(void)
 {
     if (!fat_cache.valid || !fat_cache.dirty)
         return;
@@ -93,12 +101,19 @@ void fat32_flush(void)
     fat_cache.dirty = false;
 }
 
+void fat32_flush(void)
+{
+    acquire(&fat_lock);
+    fat32_flush_locked();
+    release(&fat_lock);
+}
+
 static u8 *get_fat_sector(u32 sec_idx)
 {
     if (fat_cache.valid && fat_cache.sec_idx == sec_idx)
         return fat_cache.data;
 
-    fat32_flush();
+    fat32_flush_locked();
     if (!emmc_read_blocks(fs.fat_lba + sec_idx, 1, fat_cache.data))
     {
         fat_cache.valid = false;
@@ -182,7 +197,7 @@ static bool name_match(const u8 entry_name[11], const char target[11])
     return true;
 }
 
-bool fat32_init(void)
+static bool fat32_init_locked(void)
 {
     u8 mbr[SECTOR_SIZE];
     if (!emmc_read_blocks(0, 1, mbr))
@@ -230,6 +245,15 @@ bool fat32_init(void)
     return true;
 }
 
+bool fat32_init(void)
+{
+    initlock(&fat_lock, "fat32");
+    acquire(&fat_lock);
+    bool ok = fat32_init_locked();
+    release(&fat_lock);
+    return ok;
+}
+
 static void free_cluster_chain(u32 start_clus)
 {
     u32 clus = start_clus;
@@ -241,7 +265,7 @@ static void free_cluster_chain(u32 start_clus)
             next_free_hint = clus;
         clus = nxt;
     }
-    fat32_flush();
+    fat32_flush_locked();
 }
 
 static u32 alloc_cluster(u32 prev_clus, bool zero_fill)
@@ -296,21 +320,28 @@ static bool sync_dir_entry(FatFile *file)
     return true;
 }
 
-void fat32_close(FatFile *file)
+static void fat32_close_locked(FatFile *file)
 {
     if (!fs.mounted || !file || !file->valid)
         return;
-    fat32_flush();
+    fat32_flush_locked();
     if (file->dirty)
         sync_dir_entry(file);
 }
 
-bool fat32_create(const char *path, bool truncate, FatFile *out)
+void fat32_close(FatFile *file)
+{
+    acquire(&fat_lock);
+    fat32_close_locked(file);
+    release(&fat_lock);
+}
+
+static bool fat32_create_locked(const char *path, bool truncate, FatFile *out)
 {
     if (!fs.mounted || !out)
         return false;
 
-    if (fat32_open(path, out))
+    if (fat32_open_locked(path, out))
     {
         if (truncate && out->first_cluster >= 2)
         {
@@ -369,14 +400,22 @@ bool fat32_create(const char *path, bool truncate, FatFile *out)
         if (nxt >= 0x0FFFFFF8U)
         {
             nxt = alloc_cluster(clus, true);
-            fat32_flush();
+            fat32_flush_locked();
         }
         clus = nxt;
     }
     return false;
 }
 
-isize fat32_write(FatFile *file, const void *src, u32 offset, u32 len)
+bool fat32_create(const char *path, bool truncate, FatFile *out)
+{
+    acquire(&fat_lock);
+    bool ok = fat32_create_locked(path, truncate, out);
+    release(&fat_lock);
+    return ok;
+}
+
+static isize fat32_write_locked(FatFile *file, const void *src, u32 offset, u32 len)
 {
     if (!fs.mounted || !file || !file->valid)
         return -1;
@@ -490,7 +529,15 @@ isize fat32_write(FatFile *file, const void *src, u32 offset, u32 len)
     return (isize)written;
 }
 
-void fat32_list_root(void)
+isize fat32_write(FatFile *file, const void *src, u32 offset, u32 len)
+{
+    acquire(&fat_lock);
+    isize n = fat32_write_locked(file, src, offset, len);
+    release(&fat_lock);
+    return n;
+}
+
+static void fat32_list_root_locked(void)
 {
     if (!fs.mounted)
         return;
@@ -524,7 +571,14 @@ void fat32_list_root(void)
     }
 }
 
-bool fat32_open(const char *path, FatFile *out)
+void fat32_list_root(void)
+{
+    acquire(&fat_lock);
+    fat32_list_root_locked();
+    release(&fat_lock);
+}
+
+static bool fat32_open_locked(const char *path, FatFile *out)
 {
     if (!fs.mounted || !out)
         return false;
@@ -569,7 +623,15 @@ bool fat32_open(const char *path, FatFile *out)
     return false;
 }
 
-isize fat32_read(const FatFile *file, void *dst, u32 offset, u32 len)
+bool fat32_open(const char *path, FatFile *out)
+{
+    acquire(&fat_lock);
+    bool ok = fat32_open_locked(path, out);
+    release(&fat_lock);
+    return ok;
+}
+
+static isize fat32_read_locked(const FatFile *file, void *dst, u32 offset, u32 len)
 {
     if (!fs.mounted || !file || !file->valid)
         return -1;
@@ -618,7 +680,15 @@ isize fat32_read(const FatFile *file, void *dst, u32 offset, u32 len)
     return (isize)read_total;
 }
 
-int fat32_read_root_entries(FatDirInfo *out, int max_entries)
+isize fat32_read(const FatFile *file, void *dst, u32 offset, u32 len)
+{
+    acquire(&fat_lock);
+    isize n = fat32_read_locked(file, dst, offset, len);
+    release(&fat_lock);
+    return n;
+}
+
+static int fat32_read_root_entries_locked(FatDirInfo *out, int max_entries)
 {
     if (!fs.mounted || !out || max_entries <= 0)
         return -1;
@@ -660,4 +730,12 @@ int fat32_read_root_entries(FatDirInfo *out, int max_entries)
         clus = next_cluster(clus);
     }
     return count;
+}
+
+int fat32_read_root_entries(FatDirInfo *out, int max_entries)
+{
+    acquire(&fat_lock);
+    int n = fat32_read_root_entries_locked(out, max_entries);
+    release(&fat_lock);
+    return n;
 }

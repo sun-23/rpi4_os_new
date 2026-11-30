@@ -37,6 +37,9 @@
 #define PORTSC_PED (1U << 1)
 #define PORTSC_PR (1U << 4)
 #define PORTSC_PP (1U << 9)
+#define PORTSC_PLS_SHIFT 5
+#define PORTSC_PLS_MASK (0xFU << PORTSC_PLS_SHIFT)
+#define PORTSC_PLS_U0 0U
 #define PORTSC_SPEED_SHIFT 10
 #define PORTSC_SPEED_MASK (0xFU << PORTSC_SPEED_SHIFT)
 #define PORTSC_CSC (1U << 17)
@@ -198,8 +201,16 @@ static void zero_page(void *p)
 static inline void xhci_ack_interrupts(void)
 {
     u64 ir0 = xhci.rt_base + 0x20UL;
-    device_put_u32(xhci.op_base + XHCI_OP_USBSTS, USBSTS_EINT);
+
+    // USBSTS contains several RW1C sources besides EINT (PCD, HSE, HCE, ...).
+    // INTA is level-triggered and stays asserted while *any* enabled source is
+    // set, so write back every set bit to clear them all (matches Circle's
+    // xhcidevice interrupt handler). Clearing only EINT can leave PCD set and
+    // cause an interrupt storm after a port-change event.
+    u32 status = device_get_u32(xhci.op_base + XHCI_OP_USBSTS);
+    device_put_u32(xhci.op_base + XHCI_OP_USBSTS, status | USBSTS_EINT);
     device_put_u32(ir0 + 0x00UL, (1U << 1) | 1U); // IE=1, clear IP (RW1C)
+    arch_dsb_sy();
 }
 
 static void xhci_handle_hid_transfer(UsbHidDevice *dev, u32 status)
@@ -342,6 +353,29 @@ static u16 default_ep0_mps(u8 speed)
     return 8;      // Full-Speed (1) or Low-Speed (2)
 }
 
+// Convert a USB endpoint bInterval to the xHCI endpoint context interval
+// encoding (2^(Interval-1) microframes for HS/SS, 125us units for FS/LS).
+static u8 xhci_convert_interval(u8 bInterval, u8 speed)
+{
+    if (bInterval == 0)
+        bInterval = 1;
+
+    if (speed >= 3)
+    {
+        if (bInterval > 16)
+            bInterval = 16;
+        return (u8)(bInterval - 1);
+    }
+
+    unsigned i;
+    for (i = 3; i < 11; i++)
+    {
+        if (125U * (1U << i) >= 1000U * bInterval)
+            break;
+    }
+    return (u8)i;
+}
+
 static void xhci_setup_hid_device(u8 port_idx, u8 speed)
 {
     u8 slot_id = 0, cc = 0;
@@ -436,7 +470,11 @@ static void xhci_setup_hid_device(u8 port_idx, u8 speed)
     u16 total_len = (u16)desc_buf[2] | ((u16)desc_buf[3] << 8);
     if (total_len > 256)
         total_len = 256;
-    xhci_control_xfer(dev, 0x80, 6, (2U << 8) | 0, 0, total_len, desc_buf);
+    if (!xhci_control_xfer(dev, 0x80, 6, (2U << 8) | 0, 0, total_len, desc_buf))
+    {
+        kprintf("xhci: full GET_DESCRIPTOR(Config) failed slot %u\n", slot_id);
+        return;
+    }
 
     // Parse descriptors for bInterfaceClass == 0x03 (HID), bInterfaceSubClass == 0x01 (Boot)
     u8 config_val = desc_buf[5];
@@ -489,9 +527,15 @@ static void xhci_setup_hid_device(u8 port_idx, u8 speed)
     }
 
     // SET_CONFIGURATION(config_val) and SET_PROTOCOL(0 = Boot Protocol), and SET_IDLE(0)
-    xhci_control_xfer(dev, 0x00, 9, config_val, 0, 0, NULL);
-    xhci_control_xfer(dev, 0x21, 11, 0, dev->iface_num, 0, NULL);
-    xhci_control_xfer(dev, 0x21, 10, 0, dev->iface_num, 0, NULL);
+    if (!xhci_control_xfer(dev, 0x00, 9, config_val, 0, 0, NULL))
+    {
+        kprintf("xhci: SET_CONFIGURATION failed slot %u\n", slot_id);
+        return;
+    }
+    if (!xhci_control_xfer(dev, 0x21, 11, 0, dev->iface_num, 0, NULL))
+        kprintf("xhci: SET_PROTOCOL(boot) failed slot %u\n", slot_id);
+    if (!xhci_control_xfer(dev, 0x21, 10, 0, dev->iface_num, 0, NULL))
+        kprintf("xhci: SET_IDLE failed slot %u\n", slot_id);
 
     // Configure Interrupt IN Endpoint via Configure Endpoint Command
     for (usize i = 0; i < 2048; i++)
@@ -501,14 +545,14 @@ static void xhci_setup_hid_device(u8 port_idx, u8 speed)
     sc[0] = ((u32)dev->intr_ep_num << 27) | ((u32)speed << 20);
     sc[1] = ((u32)(port_idx + 1) << 16);
 
-    u32 interval = (speed >= 3) ? (dev->intr_interval ? dev->intr_interval : 4) : 6;
+    u8 interval = xhci_convert_interval(dev->intr_interval, speed);
     u32 *iep = (u32 *)(in_ctx + (u32)(dev->intr_ep_num + 1) * xhci.ctx_size);
-    iep[0] = (interval << 16);
+    iep[0] = ((u32)interval << 16);
     iep[1] = ((u32)dev->intr_mps << 16) | (7U << 3) | (3U << 1); // EP Type = Interrupt IN (7)
     u64 iring_pa = V2P((u64)dev->intr_ring) | 1ULL;
     iep[2] = (u32)iring_pa;
     iep[3] = (u32)(iring_pa >> 32);
-    iep[4] = 8;
+    iep[4] = 16 | ((u32)dev->intr_mps << 16); // Average TRB length + Max ESIT payload
 
     if (!xhci_send_cmd(V2P((u64)in_ctx), 0,
                        TRB_TYPE(TRB_TYPE_CONFIG_EP) | ((u32)slot_id << 24),
@@ -587,13 +631,22 @@ bool xhci_init(void)
     u32 max_sp = ((hcsparams2 >> 21) & 0x1FU) | (((hcsparams2 >> 27) & 0x1FU) << 5);
     if (max_sp > 0)
     {
-        u64 *sp_arr = (u64 *)kalloc_dma(1);
-        for (u32 i = 0; i < max_sp; i++)
+        u32 sp_pages = (max_sp * sizeof(u64) + PGSIZE - 1) / PGSIZE;
+        if (sp_pages == 0)
+            sp_pages = 1;
+
+        u64 *sp_arr = (u64 *)kalloc_dma(sp_pages);
+        if (sp_arr)
         {
-            void *sp_buf = kalloc_dma(1);
-            sp_arr[i] = V2P((u64)sp_buf);
+            for (u32 i = 0; i < max_sp; i++)
+            {
+                void *sp_buf = kalloc_dma(1);
+                if (!sp_buf)
+                    break;
+                sp_arr[i] = V2P((u64)sp_buf);
+            }
+            xhci.dcbaa[0] = V2P((u64)sp_arr);
         }
-        xhci.dcbaa[0] = V2P((u64)sp_arr);
     }
     device_put_u64(xhci.op_base + XHCI_OP_DCBAAP, V2P((u64)xhci.dcbaa));
 
@@ -647,16 +700,37 @@ bool xhci_init(void)
                 // USB 2.0 port requires Port Reset (PR) before it enters Enabled state
                 u32 rst = (sc & PORTSC_PRESERVE_MASK) | PORTSC_PR;
                 device_put_u32(xhci.op_base + XHCI_OP_PORTSC(p), rst);
+
+                // Wait until the controller clears PR (reset complete).
                 for (int w = 0; w < 100; w++)
                 {
                     sc = device_get_u32(xhci.op_base + XHCI_OP_PORTSC(p));
-                    if (sc & PORTSC_PRC)
-                    {
-                        device_put_u32(xhci.op_base + XHCI_OP_PORTSC(p), (sc & PORTSC_PRESERVE_MASK) | PORTSC_PRC);
+                    if (!(sc & PORTSC_PR))
                         break;
-                    }
                     delay_ms(1);
                 }
+
+                if (sc & PORTSC_PRC)
+                    device_put_u32(xhci.op_base + XHCI_OP_PORTSC(p),
+                                   (sc & PORTSC_PRESERVE_MASK) | PORTSC_PRC);
+
+                sc = device_get_u32(xhci.op_base + XHCI_OP_PORTSC(p));
+                speed = (u8)((sc & PORTSC_SPEED_MASK) >> PORTSC_SPEED_SHIFT);
+
+                // SuperSpeed links must reach U0 before the device is addressed.
+                if (speed == 4)
+                {
+                    for (int w = 0; w < 100; w++)
+                    {
+                        sc = device_get_u32(xhci.op_base + XHCI_OP_PORTSC(p));
+                        if (((sc & PORTSC_PLS_MASK) >> PORTSC_PLS_SHIFT) == PORTSC_PLS_U0)
+                            break;
+                        delay_ms(1);
+                    }
+                }
+
+                // Give the device time to settle after reset (Circle uses 100 ms).
+                delay_ms(100);
                 sc = device_get_u32(xhci.op_base + XHCI_OP_PORTSC(p));
                 speed = (u8)((sc & PORTSC_SPEED_MASK) >> PORTSC_SPEED_SHIFT);
             }
@@ -681,79 +755,101 @@ void xhci_poll(void)
 
     acquire(&xhci.lock);
     u64 ir0 = xhci.rt_base + 0x20UL;
-    while (1)
+
+    // Process events in batches, then acknowledge. A mouse click normally
+    // produces a button-press report and a button-release report back-to-back.
+    // If the release event arrives after we finish draining the ring but
+    // before we clear USBSTS.EINT, acknowledging once would strand that event
+    // and leave the interrupt endpoint with no armed TRB. Re-check the ring
+    // after the ack and process anything that arrived in that window.
+    for (;;)
     {
-        arch_dsb_sy();
-        XhciTrb *ev = &xhci.evt_ring[xhci.evt_deq];
-        u32 ctrl = ev->control;
-        if ((ctrl & TRB_CYCLE) != xhci.evt_ccs)
-            break;
-
-        u8 type = (u8)TRB_GET_TYPE(ctrl);
-        u8 slot = (u8)((ctrl >> 24) & 0xFFU);
-        u32 status = ev->status;
-        u64 param = ev->param;
-
-        xhci.evt_deq++;
-        if (xhci.evt_deq == XHCI_RING_TRBS)
+        for (;;)
         {
-            xhci.evt_deq = 0;
-            xhci.evt_ccs ^= 1;
-        }
-        u64 deq_pa = V2P((u64)&xhci.evt_ring[xhci.evt_deq]);
-        device_put_u64(ir0 + 0x18UL, deq_pa | (1ULL << 3));
+            arch_dsb_sy();
+            XhciTrb *ev = &xhci.evt_ring[xhci.evt_deq];
+            u32 ctrl = ev->control;
+            if ((ctrl & TRB_CYCLE) != xhci.evt_ccs)
+                break;
 
-        if (type == TRB_TYPE_TRANSFER_EVT && slot >= 1 && slot <= XHCI_MAX_SLOTS)
-        {
-            UsbHidDevice *dev = &xhci.hid_devs[slot - 1];
-            if (dev->active)
+            u8 type = (u8)TRB_GET_TYPE(ctrl);
+            u8 slot = (u8)((ctrl >> 24) & 0xFFU);
+            u32 status = ev->status;
+            u64 param = ev->param;
+
+            xhci.evt_deq++;
+            if (xhci.evt_deq == XHCI_RING_TRBS)
             {
-                xhci_handle_hid_transfer(dev, status);
+                xhci.evt_deq = 0;
+                xhci.evt_ccs ^= 1;
             }
-        }
-        else if (type == TRB_TYPE_PORT_CHG_EVT)
-        {
-            u8 port_id = (u8)((param >> 24) & 0xFFU);
-            if (port_id >= 1 && port_id <= xhci.max_ports)
-            {
-                u8 p = port_id - 1;
-                u32 sc = device_get_u32(xhci.op_base + XHCI_OP_PORTSC(p));
-                // Clear change bits (W1C) without clearing RW1CS PORTSC_PED
-                device_put_u32(xhci.op_base + XHCI_OP_PORTSC(p),
-                               (sc & PORTSC_PRESERVE_MASK) | PORTSC_W1C_MASK);
+            u64 deq_pa = V2P((u64)&xhci.evt_ring[xhci.evt_deq]);
+            device_put_u64(ir0 + 0x18UL, deq_pa | (1ULL << 3));
 
-                if (sc & PORTSC_CCS)
+            if (type == TRB_TYPE_TRANSFER_EVT && slot >= 1 && slot <= XHCI_MAX_SLOTS)
+            {
+                UsbHidDevice *dev = &xhci.hid_devs[slot - 1];
+                if (dev->active)
                 {
-                    // Device attached: issue Port Reset (PR) if not yet enabled
-                    if (!(sc & PORTSC_PED))
+                    xhci_handle_hid_transfer(dev, status);
+                }
+            }
+            else if (type == TRB_TYPE_PORT_CHG_EVT)
+            {
+                u8 port_id = (u8)((param >> 24) & 0xFFU);
+                if (port_id >= 1 && port_id <= xhci.max_ports)
+                {
+                    u8 p = port_id - 1;
+                    u32 sc = device_get_u32(xhci.op_base + XHCI_OP_PORTSC(p));
+                    // Clear change bits (W1C) without clearing RW1CS PORTSC_PED
+                    device_put_u32(xhci.op_base + XHCI_OP_PORTSC(p),
+                                   (sc & PORTSC_PRESERVE_MASK) | PORTSC_W1C_MASK);
+
+                    if (sc & PORTSC_CCS)
                     {
-                        u32 rst = (sc & PORTSC_PRESERVE_MASK) | PORTSC_PR;
-                        device_put_u32(xhci.op_base + XHCI_OP_PORTSC(p), rst);
+                        // Device attached: issue Port Reset (PR) if not yet enabled
+                        if (!(sc & PORTSC_PED))
+                        {
+                            u32 rst = (sc & PORTSC_PRESERVE_MASK) | PORTSC_PR;
+                            device_put_u32(xhci.op_base + XHCI_OP_PORTSC(p), rst);
+                        }
+                        else
+                        {
+                            // Port Reset completed (PRC -> PED=1): enumerate device
+                            bool already_active = false;
+                            for (u32 i = 0; i < XHCI_MAX_SLOTS; i++)
+                            {
+                                if (xhci.hid_devs[i].active && xhci.hid_devs[i].port_id == port_id)
+                                    already_active = true;
+                            }
+                            if (!already_active)
+                            {
+                                // Let the device settle after the reset before
+                                // issuing Enable Slot / Address Device.
+                                delay_ms(100);
+                                sc = device_get_u32(xhci.op_base + XHCI_OP_PORTSC(p));
+                                u8 speed = (u8)((sc & PORTSC_SPEED_MASK) >> PORTSC_SPEED_SHIFT);
+                                xhci_setup_hid_device(p, speed);
+                            }
+                        }
                     }
                     else
                     {
-                        // Port Reset completed (PRC -> PED=1): enumerate device
-                        bool already_active = false;
-                        for (u32 i = 0; i < XHCI_MAX_SLOTS; i++)
-                        {
-                            if (xhci.hid_devs[i].active && xhci.hid_devs[i].port_id == port_id)
-                                already_active = true;
-                        }
-                        if (!already_active)
-                        {
-                            u8 speed = (u8)((sc & PORTSC_SPEED_MASK) >> PORTSC_SPEED_SHIFT);
-                            xhci_setup_hid_device(p, speed);
-                        }
+                        // Device detached (CCS == 0)
+                        xhci_teardown_port(port_id);
                     }
-                }
-                else
-                {
-                    // Device detached (CCS == 0)
-                    xhci_teardown_port(port_id);
                 }
             }
         }
+
+        xhci_ack_interrupts();
+        arch_dsb_sy();
+
+        // If a new event landed before the ack, process it before returning.
+        XhciTrb *next = &xhci.evt_ring[xhci.evt_deq];
+        if ((next->control & TRB_CYCLE) != xhci.evt_ccs)
+            break;
     }
-    xhci_ack_interrupts();
+
     release(&xhci.lock);
 }

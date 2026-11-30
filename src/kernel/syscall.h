@@ -22,6 +22,8 @@
 #define SYS_shm_create 402
 #define SYS_shm_map 403
 #define SYS_shm_destroy 404
+#define SYS_fb_flush 405
+#define SYS_yield 406
 
 typedef struct
 {

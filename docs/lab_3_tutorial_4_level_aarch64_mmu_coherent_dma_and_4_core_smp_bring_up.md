@@ -54,7 +54,7 @@ On Cortex-A72, peripheral hardware (VideoCore GPU, EMMC2 SDHCI, VL805 xHCI) perf
 | `MAIR_EL1` Index | Encoding | Attribute Constant | Regions Mapped | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
 | **Attr 0** | `0x00` | `MT_DEVICE_nGnRnE` | `0xFC00_0000`–`0xFFFF_FFFF`, `0x6_0000_0000` | MMIO registers (UART, GIC-400, PCIe/xHCI). Prevents read/write reordering and speculation. |
-| **Attr 1** | `0x44` | `MT_NORMAL_NC` | `0x3B00_0000`–`0x4000_0000` (Framebuffer), `kalloc_dma()` pages | Non-cacheable SDRAM. CPU writes hit RAM immediately without manual `dc civac` flushes. |
+| **Attr 1** | `0x44` | `MT_NORMAL_NC` | `kalloc_dma()` pages; initially `0x3B00_0000`–`0x4000_0000` | Non-cacheable SDRAM for DMA ring buffers. `fb_init()` re-maps only the allocated framebuffer range to `MT_NORMAL` and publishes frames with `SYS_fb_flush` (`dc cvac`). |
 | **Attr 2** | `0xFF` | `MT_NORMAL` | `0x0000_0000`–`0x3B00_0000` (`kalloc` pool & kernel code) | Write-Back Read/Write-Allocate Inner-Shareable cacheable RAM. Enables full CPU speed and hardware SMP coherency. |
 
 ### `kalloc_dma(npages)`

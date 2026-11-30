@@ -1,5 +1,7 @@
 #include "aarch64.h"
 #include "emmc.h"
+#include "kalloc.h"
+#include "mbox.h"
 #include "printf.h"
 #include "spinlock.h"
 #include "vm.h"
@@ -7,8 +9,9 @@
 #define SDHCI_EMMC2_BASE P2V(0xFE340000ULL)
 #define SDHCI_SDIO_BASE P2V(0xFE300000ULL)
 
-// In src/kernel/emmc.c: replace hardcoded EMMC2_BASE with a dynamic base
-u64 emmc_base = SDHCI_SDIO_BASE;
+// Selected at runtime by emmc_init(): EMMC2 on Pi 4, or the legacy
+// EMMC/SDIO controller when EMMC2 is not present (e.g. QEMU).
+u64 emmc_base = 0;
 
 #define EMMC_ARG2 (emmc_base + 0x00)
 #define EMMC_BLKSIZECNT (emmc_base + 0x04)
@@ -22,9 +25,12 @@ u64 emmc_base = SDHCI_SDIO_BASE;
 #define EMMC_STATUS (emmc_base + 0x24)
 #define EMMC_CONTROL0 (emmc_base + 0x28)
 #define EMMC_CONTROL1 (emmc_base + 0x2C)
+#define EMMC_CONTROL2 (emmc_base + 0x3C)
 #define EMMC_INTERRUPT (emmc_base + 0x30)
 #define EMMC_IRPT_MASK (emmc_base + 0x34)
 #define EMMC_IRPT_EN (emmc_base + 0x38)
+#define EMMC_CAPABILITIES (emmc_base + 0x40)
+#define EMMC_ADMA_ADDR (emmc_base + 0x58)
 #define EMMC_SLOTISR_VER (emmc_base + 0xFC)
 
 // Status bits
@@ -46,6 +52,18 @@ u64 emmc_base = SDHCI_SDIO_BASE;
 #define C1_CLK_EN (1U << 2)
 #define C1_SRST_HC (1U << 24)
 
+// Host Control 1 (EMMC_CONTROL0) bits
+#define C0_DMA_MASK (3U << 3)
+#define C0_ADMA2_32 (2U << 3)
+#define C0_4BIT (1U << 1)
+
+// Capabilities
+#define CAP_ADMA2 (1U << 19)
+
+// Transfer Mode bits
+#define CMD_DMA_EN (1U << 0)
+#define CMD_AC12_EN (1U << 2)
+
 // SD Commands (Index << 24 | Response Type | Data Flags)
 #define CMD_GO_IDLE (0U << 24)
 #define CMD_ALL_SEND_CID ((2U << 24) | (1U << 16))
@@ -62,9 +80,25 @@ u64 emmc_base = SDHCI_SDIO_BASE;
 #define ACMD_SET_BUS_WIDTH ((6U << 24) | (2U << 16))
 #define ACMD_SEND_OP_COND ((41U << 24) | (2U << 16))
 
+// ADMA2 descriptor (8 bytes, 32-bit addressing)
+typedef struct
+{
+    u32 addr;
+    u16 len;
+    u16 attr;
+} __attribute__((packed)) Adma2Desc;
+
+#define ADMA2_VALID (1U << 0)
+#define ADMA2_END (1U << 1)
+#define ADMA2_INT (1U << 2)
+#define ADMA2_ACT_TRAN (2U << 4)
+#define ADMA2_MAX_DESC 512
+
 static Spinlock emmc_lock;
 static u32 card_rca = 0;
 static bool is_sdhc = false;
+static bool use_adma = false;
+static Adma2Desc *adma_desc = NULL;
 
 static void delay_cycles(u32 count)
 {
@@ -80,6 +114,20 @@ static bool emmc_wait_mask(u64 reg, u32 mask, bool set, u32 timeout)
         if (set ? ((val & mask) == mask) : ((val & mask) == 0))
             return true;
         delay_cycles(100);
+    }
+    return false;
+}
+
+static bool emmc_wait_data_done(u32 timeout)
+{
+    while (timeout--)
+    {
+        u32 irpt = device_get_u32(EMMC_INTERRUPT);
+        if (irpt & INT_ERROR_MASK)
+            return false;
+        if (irpt & INT_DATA_DONE)
+            return true;
+        delay_cycles(50);
     }
     return false;
 }
@@ -121,6 +169,58 @@ static bool emmc_send_acmd(u32 acmd, u32 arg, u32 *resp0)
     return emmc_send_cmd(acmd, arg, resp0);
 }
 
+static void emmc_delay_us(u32 us)
+{
+    u64 freq = get_clock_frequency();
+    u64 ticks = (freq / 1000000ULL) * (u64)us;
+    u64 start = get_timestamp();
+
+    while ((get_timestamp() - start) < ticks)
+        asm volatile("nop");
+}
+
+// Convert a target SD clock into the SDHCI 10-bit divider field. This matches
+// the power-of-two divider selection used by Circle, which is required for the
+// BCM2711 EMMC2 controller (base clock is commonly 100 MHz, not 200 MHz).
+static u32 emmc_clock_div(u32 base_clock, u32 target_rate)
+{
+    u32 target_div = 1;
+
+    if (target_rate == 0)
+        target_rate = 1;
+
+    if (target_rate <= base_clock)
+    {
+        target_div = base_clock / target_rate;
+        if (base_clock % target_rate)
+            target_div--;
+    }
+
+    int first_bit = -1;
+    for (int b = 31; b >= 0; b--)
+    {
+        if (target_div & (1U << b))
+        {
+            first_bit = b;
+            target_div &= ~(1U << b);
+            if (target_div)
+                first_bit++;
+            break;
+        }
+    }
+
+    if (first_bit < 0)
+        first_bit = 31;
+    if (first_bit > 31)
+        first_bit = 31;
+
+    u32 divisor = (first_bit == 0) ? 0 : (1U << (first_bit - 1));
+    if (divisor > 0x3FFU)
+        divisor = 0x3FFU;
+
+    return ((divisor & 0xFFU) << 8) | (((divisor >> 8) & 0x3U) << 6);
+}
+
 static bool emmc_set_clock(u32 div)
 {
     u32 c1 = device_get_u32(EMMC_CONTROL1);
@@ -131,7 +231,8 @@ static bool emmc_set_clock(u32 div)
     // Encode 10-bit divider into CONTROL1 bits [15:8] (low 8) and [7:6] (high 2)
     u32 d_lo = (div & 0xFFU) << 8;
     u32 d_hi = ((div >> 8) & 0x3U) << 6;
-    c1 = (c1 & ~0xFFE0U) | d_lo | d_hi | C1_CLK_INTLEN | (0xEU << 16);
+    c1 &= ~(0xFFE0U | (0xFU << 16));
+    c1 |= d_lo | d_hi | C1_CLK_INTLEN | (11U << 16);
     device_put_u32(EMMC_CONTROL1, c1);
 
     if (!emmc_wait_mask(EMMC_CONTROL1, C1_CLK_STABLE, true, 100000))
@@ -142,13 +243,94 @@ static bool emmc_set_clock(u32 div)
     return true;
 }
 
+static u64 emmc_cache_line_size(void)
+{
+    u64 ctr;
+    asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    return 4ULL << ((ctr >> 16) & 0xF);
+}
+
+// Clean the range to the point of coherency before the controller reads it.
+static void emmc_cache_clean(const void *buf, u32 bytes)
+{
+    u64 line = emmc_cache_line_size();
+    u64 start = (u64)buf & ~(line - 1);
+    u64 end = (u64)buf + bytes;
+
+    for (u64 p = start; p < end; p += line)
+        asm volatile("dc cvac, %0" : : "r"(p) : "memory");
+    arch_dsb_sy();
+}
+
+// Drop any dirty/stale lines before DMA overwrites the buffer, then discard
+// the lines the CPU may have prefetched while the transfer was in flight.
+static void emmc_cache_clean_inval(const void *buf, u32 bytes)
+{
+    u64 line = emmc_cache_line_size();
+    u64 start = (u64)buf & ~(line - 1);
+    u64 end = (u64)buf + bytes;
+
+    for (u64 p = start; p < end; p += line)
+        asm volatile("dc civac, %0" : : "r"(p) : "memory");
+    arch_dsb_sy();
+}
+
+static void emmc_cache_inval(const void *buf, u32 bytes)
+{
+    u64 line = emmc_cache_line_size();
+    u64 start = (u64)buf & ~(line - 1);
+    u64 end = (u64)buf + bytes;
+
+    for (u64 p = start; p < end; p += line)
+        asm volatile("dc ivac, %0" : : "r"(p) : "memory");
+    arch_dsb_sy();
+}
+
+static bool emmc_adma_build(const void *buf, u32 bytes)
+{
+    u64 va = (u64)buf;
+    u32 done = 0;
+    u32 n = 0;
+
+    while (done < bytes && n < ADMA2_MAX_DESC)
+    {
+        u64 cur = va + done;
+        u32 chunk = bytes - done;
+        u32 page_left = (u32)(PGSIZE - (cur & (PGSIZE - 1)));
+
+        if (chunk > page_left)
+            chunk = page_left;
+        if (chunk > 0x10000U)
+            chunk = 0x10000U;
+
+        u64 pa = V2P(cur);
+        if (pa > 0xFFFFFFFFULL)
+            return false;
+
+        adma_desc[n].addr = (u32)pa;
+        adma_desc[n].len = (u16)(chunk == 0x10000U ? 0U : chunk);
+        adma_desc[n].attr = ADMA2_VALID | ADMA2_ACT_TRAN;
+        done += chunk;
+        n++;
+    }
+
+    if (done != bytes || n == 0)
+        return false;
+
+    adma_desc[n - 1].attr |= ADMA2_END | ADMA2_INT;
+    arch_dsb_sy();
+    return true;
+}
+
 static bool emmc_try_init(u64 base)
 {
     emmc_base = base;
+    use_adma = false;
     arch_dsb_sy();
 
-    // Reset Host Controller
+    // Reset Host Controller and clear Host Control 2 (1.8V signalling etc.)
     device_put_u32(EMMC_CONTROL0, 0);
+    device_put_u32(EMMC_CONTROL2, 0);
     device_put_u32(EMMC_CONTROL1, C1_SRST_HC);
     if (!emmc_wait_mask(EMMC_CONTROL1, C1_SRST_HC, false, 100000))
     {
@@ -156,8 +338,39 @@ static bool emmc_try_init(u64 base)
         return false;
     }
 
-    // Set 400 kHz identification clock (assuming 200 MHz base clock -> div = 250)
-    if (!emmc_set_clock(250))
+    // Power the SD interface: SD Bus Power on, 3.3V voltage select.
+    u32 c0 = device_get_u32(EMMC_CONTROL0);
+    device_put_u32(EMMC_CONTROL0, c0 | (0x0FU << 8));
+    emmc_delay_us(2000);
+
+    u32 caps = device_get_u32(EMMC_CAPABILITIES);
+    u32 status = device_get_u32(EMMC_STATUS);
+    if (!(status & (1U << 16)))
+        kprintf("emmc2: card detect is not asserted (continuing)\n");
+
+    // The BCM2711 EMMC2 base clock is normally 100 MHz. Query the firmware
+    // clock manager instead of assuming 200 MHz, falling back to the SDHCI
+    // capability field and then to 100 MHz.
+    u32 clock_id = (base == SDHCI_EMMC2_BASE) ? 12U : 1U;
+    u32 base_clock = mbox_get_clock_rate(clock_id);
+    if (!base_clock)
+    {
+        u32 mhz = (caps >> 8) & 0xFFU;
+        base_clock = mhz ? mhz * 1000000U : 100000000U;
+    }
+
+    // The EMMC/EMMC2 base clock is no faster than 200 MHz. Reject obviously
+    // bogus mailbox answers instead of programming an unusable divider.
+    if (base_clock < 25000000U || base_clock > 250000000U)
+    {
+        kprintf("emmc2: ignoring implausible base clock %u Hz\n", base_clock);
+        base_clock = 100000000U;
+    }
+
+    kprintf("emmc2: base clock=%u Hz, caps=0x%x\n", base_clock, caps);
+
+    // Set 400 kHz identification clock.
+    if (!emmc_set_clock(emmc_clock_div(base_clock, 400000)))
     {
         kprintf("emmc2: clock stabilization failed\n");
         return false;
@@ -166,6 +379,21 @@ static bool emmc_try_init(u64 base)
     device_put_u32(EMMC_IRPT_EN, 0);
     device_put_u32(EMMC_IRPT_MASK, 0xFFFFFFFFU);
     device_put_u32(EMMC_INTERRUPT, 0xFFFFFFFFU);
+
+    // Enable ADMA2 when the controller advertises it. A 4 KB descriptor page
+    // covers 32 MB of transfers (one descriptor per 4 KB page).
+    if (caps & CAP_ADMA2)
+    {
+        if (!adma_desc)
+            adma_desc = (Adma2Desc *)kalloc_dma(1);
+        if (adma_desc)
+        {
+            u32 c0 = device_get_u32(EMMC_CONTROL0);
+            device_put_u32(EMMC_CONTROL0, (c0 & ~C0_DMA_MASK) | C0_ADMA2_32);
+            use_adma = true;
+        }
+    }
+    kprintf("emmc2: caps=0x%x adma2=%s\n", caps, use_adma ? "on" : "off");
 
     // CMD0: Reset card to idle
     if (!emmc_send_cmd(CMD_GO_IDLE, 0, NULL))
@@ -208,9 +436,9 @@ static bool emmc_try_init(u64 base)
     if (emmc_send_acmd(ACMD_SET_BUS_WIDTH, 2, NULL))
     {
         u32 c0 = device_get_u32(EMMC_CONTROL0);
-        device_put_u32(EMMC_CONTROL0, c0 | (1U << 1));
+        device_put_u32(EMMC_CONTROL0, c0 | C0_4BIT);
     }
-    emmc_set_clock(4);
+    emmc_set_clock(emmc_clock_div(base_clock, 25000000));
 
     if (!is_sdhc)
         emmc_send_cmd(CMD_SET_BLOCKLEN, SECTOR_SIZE, NULL);
@@ -223,13 +451,27 @@ static bool emmc_try_init(u64 base)
 bool emmc_init(void)
 {
     initlock(&emmc_lock, "emmc2");
-    if (emmc_try_init(SDHCI_EMMC2_BASE))
+
+    // Pi 4 uses the dedicated EMMC2 controller. Select it before the first
+    // attempt so every EMMC_* register access targets that base.
+    emmc_base = SDHCI_EMMC2_BASE;
+    kprintf("emmc: trying EMMC2 at phys 0xFE340000\n");
+    if (emmc_try_init(emmc_base))
     {
+        kprintf("emmc: using EMMC2 base 0x%llx\n", emmc_base);
         return true;
     }
-    kprintf("emmc: 0xFE340000 failed, trying 0xFE300000 (QEMU SDHCI)...\n");
+
+    // Fallback for QEMU/older boards where EMMC2 is absent.
+    kprintf("emmc: EMMC2 failed, trying legacy EMMC/SDIO at phys 0xFE300000\n");
     emmc_base = SDHCI_SDIO_BASE;
-    return emmc_try_init(SDHCI_SDIO_BASE);
+    if (emmc_try_init(emmc_base))
+    {
+        kprintf("emmc: using legacy EMMC/SDIO base 0x%llx\n", emmc_base);
+        return true;
+    }
+
+    return false;
 }
 
 bool emmc_read_blocks(u32 lba, u32 count, void *buf)
@@ -239,31 +481,67 @@ bool emmc_read_blocks(u32 lba, u32 count, void *buf)
 
     acquire(&emmc_lock);
     bool ok = false;
-    u32 *dst = (u32 *)buf;
     u32 addr = is_sdhc ? lba : (lba * SECTOR_SIZE);
+    u32 bytes = count * SECTOR_SIZE;
 
     if (!emmc_wait_mask(EMMC_STATUS, SR_CMD_INHIBIT | SR_DAT_INHIBIT, false, 100000))
         goto out;
 
     device_put_u32(EMMC_BLKSIZECNT, (count << 16) | SECTOR_SIZE);
-    u32 cmd = (count == 1) ? CMD_READ_SINGLE : CMD_READ_MULTI;
+
+    bool dma = use_adma && adma_desc && emmc_adma_build(buf, bytes);
+    u32 cmd = (count == 1) ? CMD_READ_SINGLE : (CMD_READ_MULTI | CMD_AC12_EN);
+
+    if (dma)
+    {
+        emmc_cache_clean_inval(buf, bytes);
+        device_put_u32(EMMC_ADMA_ADDR, (u32)V2P((u64)adma_desc));
+        cmd |= CMD_DMA_EN;
+    }
 
     if (!emmc_send_cmd(cmd, addr, NULL))
         goto out;
 
-    for (u32 blk = 0; blk < count; blk++)
+    if (dma)
     {
-        if (!emmc_wait_mask(EMMC_INTERRUPT, INT_READ_RDY, true, 200000))
+        if (!emmc_wait_data_done(500000))
             goto out;
-        device_put_u32(EMMC_INTERRUPT, INT_READ_RDY);
+        emmc_cache_inval(buf, bytes);
+    }
+    else
+    {
+        bool aligned = (((u64)buf & 3U) == 0);
 
-        for (u32 w = 0; w < SECTOR_SIZE / 4; w++)
+        for (u32 blk = 0; blk < count; blk++)
         {
-            dst[blk * (SECTOR_SIZE / 4) + w] = device_get_u32(EMMC_DATA);
+            if (!emmc_wait_mask(EMMC_INTERRUPT, INT_READ_RDY, true, 200000))
+                goto out;
+            device_put_u32(EMMC_INTERRUPT, INT_READ_RDY);
+
+            if (aligned)
+            {
+                u32 *dst = (u32 *)buf + blk * (SECTOR_SIZE / 4);
+                for (u32 w = 0; w < SECTOR_SIZE / 4; w++)
+                    dst[w] = device_get_u32(EMMC_DATA);
+            }
+            else
+            {
+                u8 *dst = (u8 *)buf + blk * SECTOR_SIZE;
+                for (u32 w = 0; w < SECTOR_SIZE; w += 4)
+                {
+                    u32 word = device_get_u32(EMMC_DATA);
+                    dst[w + 0] = (u8)(word);
+                    dst[w + 1] = (u8)(word >> 8);
+                    dst[w + 2] = (u8)(word >> 16);
+                    dst[w + 3] = (u8)(word >> 24);
+                }
+            }
         }
+
+        if (!emmc_wait_data_done(200000))
+            goto out;
     }
 
-    emmc_wait_mask(EMMC_INTERRUPT, INT_DATA_DONE, true, 100000);
     device_put_u32(EMMC_INTERRUPT, 0xFFFFFFFFU);
     ok = true;
 
@@ -279,38 +557,66 @@ bool emmc_write_blocks(u32 lba, u32 count, const void *buf)
 
     acquire(&emmc_lock);
     bool ok = false;
-    const u32 *src = (const u32 *)buf;
     u32 addr = is_sdhc ? lba : (lba * SECTOR_SIZE);
+    u32 bytes = count * SECTOR_SIZE;
 
     if (!emmc_wait_mask(EMMC_STATUS, SR_CMD_INHIBIT | SR_DAT_INHIBIT, false, 100000))
         goto out;
 
     device_put_u32(EMMC_BLKSIZECNT, (count << 16) | SECTOR_SIZE);
-    u32 cmd = (count == 1) ? CMD_WRITE_SINGLE : CMD_WRITE_MULTI;
+
+    bool dma = use_adma && adma_desc && emmc_adma_build(buf, bytes);
+    u32 cmd = (count == 1) ? CMD_WRITE_SINGLE : (CMD_WRITE_MULTI | CMD_AC12_EN);
+
+    if (dma)
+    {
+        emmc_cache_clean(buf, bytes);
+        device_put_u32(EMMC_ADMA_ADDR, (u32)V2P((u64)adma_desc));
+        cmd |= CMD_DMA_EN;
+    }
 
     if (!emmc_send_cmd(cmd, addr, NULL))
         goto out;
 
-    // แก้ให้อ่านคำขนาด 32-bit จาก buf แบบไม่พึ่ง 4-byte alignment (กัน Alignment Fault เวลารับ pointer ที่ offset ไม่ลงตัวด้วย 4) และเช็กผลลัพธ์ของ INT_DATA_DONE
-    for (u32 blk = 0; blk < count; blk++)
+    if (dma)
     {
-        if (!emmc_wait_mask(EMMC_INTERRUPT, INT_WRITE_RDY, true, 200000))
+        if (!emmc_wait_data_done(500000))
             goto out;
-        device_put_u32(EMMC_INTERRUPT, INT_WRITE_RDY);
+    }
+    else
+    {
+        bool aligned = (((u64)buf & 3U) == 0);
 
-        const u8 *p = (const u8 *)buf + blk * SECTOR_SIZE;
-        for (u32 w = 0; w < SECTOR_SIZE; w += 4)
+        for (u32 blk = 0; blk < count; blk++)
         {
-            u32 word = (u32)p[w] |
-                       ((u32)p[w + 1] << 8) |
-                       ((u32)p[w + 2] << 16) |
-                       ((u32)p[w + 3] << 24);
-            device_put_u32(EMMC_DATA, word);
+            if (!emmc_wait_mask(EMMC_INTERRUPT, INT_WRITE_RDY, true, 200000))
+                goto out;
+            device_put_u32(EMMC_INTERRUPT, INT_WRITE_RDY);
+
+            if (aligned)
+            {
+                const u32 *src = (const u32 *)buf + blk * (SECTOR_SIZE / 4);
+                for (u32 w = 0; w < SECTOR_SIZE / 4; w++)
+                    device_put_u32(EMMC_DATA, src[w]);
+            }
+            else
+            {
+                const u8 *p = (const u8 *)buf + blk * SECTOR_SIZE;
+                for (u32 w = 0; w < SECTOR_SIZE; w += 4)
+                {
+                    u32 word = (u32)p[w + 0] |
+                               ((u32)p[w + 1] << 8) |
+                               ((u32)p[w + 2] << 16) |
+                               ((u32)p[w + 3] << 24);
+                    device_put_u32(EMMC_DATA, word);
+                }
+            }
         }
+
+        if (!emmc_wait_data_done(200000))
+            goto out;
     }
 
-    if (!emmc_wait_mask(EMMC_INTERRUPT, INT_DATA_DONE, true, 200000))
-        goto out;
     device_put_u32(EMMC_INTERRUPT, 0xFFFFFFFFU);
     ok = true;
 

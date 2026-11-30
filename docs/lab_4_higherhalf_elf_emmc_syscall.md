@@ -13,7 +13,7 @@ By linking the kernel in the **higher half (`KERNBASE = 0xFFFF_0000_0000_0000`)*
 
 | Register | Virtual Address Range | Active When | Contents & Permissions |
 | :--- | :--- | :--- | :--- |
-| **`TTBR1_EL1`** (`kernel_pt_high`) | `0xFFFF_0000_0000_0000` – `0xFFFF_0001_0000_0000` and `0xFFFF_0006_0000_0000` – `0xFFFF_0006_0010_0000` | Always active (EL1 & EL0 traps) | Kernel `.text`/`.rodata`/`.data`/`.bss` (`0xFFFF000000080000+`), 64 KB boot stacks, `kalloc` page pool (`P2V`), VideoCore framebuffer (`MT_NORMAL_NC`), BCM2711 MMIO peripherals (`0xFFFF0000FC000000+`), and PCIe outbound window (`0xFFFF000600000000`) |
+| **`TTBR1_EL1`** (`kernel_pt_high`) | `0xFFFF_0000_0000_0000` – `0xFFFF_0001_0000_0000` and `0xFFFF_0006_0000_0000` – `0xFFFF_0006_0010_0000` | Always active (EL1 & EL0 traps) | Kernel `.text`/`.rodata`/`.data`/`.bss` (`0xFFFF000000080000+`), 64 KB boot stacks, `kalloc` page pool (`P2V`), VideoCore framebuffer (re-mapped `MT_NORMAL` cacheable by `fb_init()`), BCM2711 MMIO peripherals (`0xFFFF0000FC000000+`), and PCIe outbound window (`0xFFFF000600000000`) |
 | **`TTBR0_EL1`** (`p->pagetable`) | `0x0000_0000_0040_0000` – `0x0000_0000_8000_0000` | User processes (`EL0` & inside syscalls) | Per-process isolated user space: ELF `PT_LOAD` segments (`PTE_USER_RWX`), `sys_brk` heap (`PTE_USER_RW`), and 16 KB user stack below `0x8000_0000` (`PTE_USER_RW`) |
 | **`TTBR0_EL1`** (`kernel_pt_low`) | *(Empty table)* | Kernel-only threads (`p->pagetable == NULL`) | Unmapped low half so stray `NULL` or low-address dereferences in EL1 immediately fault |
 
@@ -63,12 +63,12 @@ Because `_start` begins executing at physical `0x80000` with `SCTLR_EL1.M == 0`,
    * `boot_l1[0]` (`0x0000_0000` – `0x3FFF_FFFF`): `1 GB` Normal WB-WA Inner-Shareable block (`0x709`).
    * `boot_l1[3]` (`0xC000_0000` – `0xFFFF_FFFF`): `1 GB` Device-nGnRnE `PXN|UXN` block (`0x00600000C0000401`).
 3. **Dual `TTBR0_EL1` + `TTBR1_EL1` Activation:** Both `TTBR0_EL1` and `TTBR1_EL1` are temporarily loaded with physical `PA(boot_l0)`. Once `SCTLR_EL1.M` flips to `1`, the current PC (`0x80xxx`) continues executing smoothly via `TTBR0_EL1` while `SP` (`__stack_top - cpuid * 0x4000`) and `VBAR_EL1` (`vectors`) are loaded with higher-half virtual addresses, and `br x2` jumps into `kmain` / `secondary_main` in `TTBR1_EL1`.
-4. **Fine-Grained Page Table Handover (`vm.c`):** Inside `kmain()`, `kvm_init()` builds the 4 KB-granule `kernel_pt_high` (including `MT_NORMAL_NC` for `0x3B00_0000..0x4000_0000` framebuffer memory and `P2V(0x6_0000_0000)` for PCIe/xHCI) and `kvm_init_hart()` switches `TTBR0_EL1` to the empty `kernel_pt_low` (`V2P((u64)kernel_pt_low)`). Framebuffer allocation (`fb_init()` / `fb_draw_test_pattern()`) runs after `kvm_init_hart()` so framebuffer writes hit the `MT_NORMAL_NC` mapping.
+4. **Fine-Grained Page Table Handover (`vm.c`):** Inside `kmain()`, `kvm_init()` builds the 4 KB-granule `kernel_pt_high` (initially `MT_NORMAL_NC` for `0x3B00_0000..0x4000_0000` framebuffer memory and `P2V(0x6_0000_0000)` for PCIe/xHCI) and `kvm_init_hart()` switches `TTBR0_EL1` to the empty `kernel_pt_low` (`V2P((u64)kernel_pt_low)`). `fb_init()` then calls `kvm_remap_ram()` to re-map the allocated framebuffer range as cacheable `MT_NORMAL`, so `fb_flush_rect()` can clean dirty rectangles with `dc cvac`.
 
 ### `P2V` / `V2P` Rules Across Kernel Subsystems
 
 * **Hardware Registers & DMA Descriptors (`V2P`):** `TTBR0_EL1`, `TTBR1_EL1`, Page Table Entries (`PTE`s), VideoCore Mailbox message buffers (`mbox.c`), and SMP spin-table jump targets (`smp.c` writing `V2P((u64)_start)` to `P2V(0xE0..0xF0)`) always receive **physical addresses**.
-* **Kernel C Pointers & MMIO (`P2V`):** `PERIPH_BASE` (`uart.h`), `GIC_BASE` (`gic.h`), `MBOX_BASE` (`mbox.c`), `SDHCI_EMMC2_BASE` / `SDHCI_SDIO_BASE` (`emmc.c`), `fb_state.addr` (`fb.c`), `kalloc()` pages, and `walk()` / `walkaddr()` page-table reads/writes always dereference **higher-half `TTBR1_EL1` virtual addresses**.
+* **Kernel C Pointers & MMIO (`P2V`):** `PERIPH_BASE` (`uart.h`), `GIC_BASE` (`gic.h`), `MBOX_BASE` (`mbox.c`), the runtime `emmc_base` selected by `emmc_init()` (`emmc.c`), `fb_state.addr` (`fb.c`), `kalloc()` pages, and `walk()` / `walkaddr()` page-table reads/writes always dereference **higher-half `TTBR1_EL1` virtual addresses**.
 
 ---
 
@@ -78,14 +78,17 @@ Because `_start` begins executing at physical `0x80000` with `SCTLR_EL1.M == 0`,
 
 Physical Raspberry Pi 4B silicon routes the microSD card slot to the **EMMC2** controller (`0xFE340000`), whereas QEMU `-M raspi4b` wires `-drive if=sd` to the legacy SDHCI controller (`0xFE300000`). `emmc_init()` probes `P2V(0xFE340000ULL)` first and automatically falls back to `P2V(0xFE300000ULL)`:
 
-1. **Controller Reset & Clock Setup:** Resets the host controller (`C1_SRST_HC`), configures a 400 kHz identification clock (`div = 250`, encoded in 10-bit SDHCI format across `CONTROL1[15:8]` and `[7:6]`), and unmasks interrupt status bits (`IRPT_MASK = 0xFFFFFFFF`, `IRPT_EN = 0` for polling).
-2. **SD Card Identification Sequence:**
+1. **Runtime Controller Selection:** `emmc_init()` explicitly sets the global `emmc_base` to `P2V(0xFE340000)` before the first probe, logs the selected controller, and falls back to `P2V(0xFE300000)` only if EMMC2 fails. Every `EMMC_*` register macro uses that runtime base, so later `emmc_read_blocks()` / `emmc_write_blocks()` calls target whichever controller initialized successfully.
+2. **Power & Host Control:** After `C1_SRST_HC`, the driver clears Host Control 2 (`CONTROL2 = 0`) and enables SD Bus Power with 3.3 V selection (`CONTROL0 |= 0x0F << 8`). It also checks the card-detect status bit and logs a warning rather than silently continuing.
+3. **Clock Selection:** The firmware clock manager is queried through the property mailbox (`mbox_get_clock_rate(12)` for EMMC2, `1` for EMMC). The driver computes the SDHCI 10-bit divider from that rate with Circle's power-of-two algorithm, defaults to 100 MHz if the mailbox answer is unavailable or implausible, and programs 400 kHz for identification and 25 MHz for data transfer. This avoids the old hard-coded 200 MHz assumption (the Pi 4 EMMC2 base clock is commonly 100 MHz).
+4. **DMA & PIO Data Path:** `CAP_ADMA2` is checked at runtime. When supported, `emmc_read_blocks()` / `emmc_write_blocks()` build 32-bit ADMA2 descriptors in a `kalloc_dma()` page, clean/invalidate the data buffer, and wait for `INT_DATA_DONE`. Otherwise they use word-wide PIO FIFO accesses (`u32` stores/loads for aligned buffers). Multi-block commands enable `AC12EN`.
+5. **SD Card Identification Sequence:**
    * `CMD0` (`GO_IDLE`): Resets card to idle state.
    * `CMD8` (`SEND_IF_COND`, arg `0x1AA`): Verifies SD v2.0 voltage compatibility.
    * `ACMD41` (`CMD55` + `CMD41` with `HCS` bit `1 << 30`): Polls OCR until power-up completes (`bit 31`) and records `is_sdhc` (`bit 30`).
    * `CMD2` & `CMD3`: Fetches CID and publishes the card's Relative Card Address (`RCA`).
-   * `CMD7` & `ACMD6`: Selects the card into Transfer State, switches to 4-bit bus width, and raises the clock to 25 MHz (`div = 4`).
-3. **SMP-Safe Block I/O:** `emmc_read_blocks()` and `emmc_write_blocks()` acquire `emmc_lock` so concurrent reads from multiple cores never interleave FIFO words in `EMMC_DATA`.
+   * `CMD7` & `ACMD6`: Selects the card into Transfer State, switches to 4-bit bus width, and raises the clock to 25 MHz.
+6. **Concurrency:** `emmc_lock` serializes block transfers. `fat_lock` in `fat32.c` serializes complete FAT32 operations, because the single global FAT-sector cache and allocation hint cannot tolerate a concurrent `fat32_write()` and `fat32_read()` from the screenshot saver and a shell/`kexec`.
 
 ### FAT32 Filesystem & Host Image Builder (`src/kernel/fat32.c` & `tools/mkfs_fat32.py`)
 
@@ -94,6 +97,7 @@ Physical Raspberry Pi 4B silicon routes the microSD card slot to the **EMMC2** c
   * `fat32_init()` reads LBA `0` to verify the `0x55AA` MBR signature, extracts Partition 1's starting LBA (`2048`), and parses the Volume Boot Record (`Fat32Bpb`) to compute `fat_lba` and `data_lba`.
   * `fat32_open()` converts paths like `"/INIT.ELF"` into space-padded 11-byte `8.3` uppercase names (`"INIT    ELF"`) and walks the root directory cluster chain via `next_cluster()`.
   * `fat32_read()` skips `(offset / bytes_per_cluster)` clusters and copies arbitrary byte ranges into kernel buffers.
+* **Write Path (`file_write` in `file.c`, `fat32_write` in `fat32.c`):** User writes are staged into a kernel page and handed to `fat32_write()` in **4 KB (whole-cluster) units**. The earlier `sizeof(kbuf)` bug (a pointer size of 8 bytes) forced a read-modify-write for every 8 bytes and made `SCREEN.BMP` saves extremely slow; it has been replaced with `PGSIZE`-sized chunks, page-wise `walkaddr()` + `memcpy`, and proper `kfree()`. The compositor also folds the 54-byte BMP header into a 16 KB cluster-aligned buffer, so each flush starts at a 4 KB boundary and takes the full-cluster multi-block path. All FAT32 operations are serialized by `fat_lock`.
 
 ---
 

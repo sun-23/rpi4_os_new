@@ -1,5 +1,6 @@
 #include "aarch64.h"
 #include "fb.h"
+#include "kalloc.h"
 #include "mbox.h"
 #include "printf.h"
 #include "vm.h"
@@ -63,12 +64,24 @@ bool fb_init(u32 width, u32 height, u32 depth)
     fb_state.width = mbox_buf[5];
     fb_state.height = mbox_buf[6];
     fb_state.depth = mbox_buf[15];
+    fb_state.pitch = mbox_buf[28];
     fb_state.addr = (u8 *)P2V((u64)(bus_addr & 0x3FFFFFFFU));
+
     u32 calc_size = fb_state.pitch * fb_state.height;
     fb_state.size = (mbox_buf[24] > calc_size) ? mbox_buf[24] : calc_size;
-    fb_state.pitch = mbox_buf[28];
 
-    kprintf("fb: %ux%u (%u-bit), pitch=%u, addr=%p, size=%u\n",
+    // The framebuffer normally lives above PHYSTOP and is therefore mapped
+    // Normal Non-Cacheable by kvm_init(). Re-map just this range as Normal
+    // Cacheable so the compositor can draw with cached stores and flush only
+    // the dirty rectangle with SYS_fb_flush().
+    u64 fb_phys = V2P((u64)fb_state.addr);
+    u64 fb_map_size = PGROUNDUP(fb_state.size);
+    if (fb_phys + fb_map_size > RAM_END)
+        fb_map_size = PGROUNDUP(RAM_END) - fb_phys;
+    if (fb_map_size > 0)
+        kvm_remap_ram(fb_phys, fb_map_size);
+
+    kprintf("fb: %ux%u (%u-bit), pitch=%u, addr=%p, size=%u (cacheable)\n",
             fb_state.width, fb_state.height, fb_state.depth,
             fb_state.pitch, fb_state.addr, fb_state.size);
     return true;
@@ -99,6 +112,53 @@ void fb_fill_rect(u32 x, u32 y, u32 w, u32 h, u32 argb)
     }
 }
 
+static u64 fb_cache_line_size(void)
+{
+    u64 ctr;
+    asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    return 4ULL << ((ctr >> 16) & 0xF);
+}
+
+// Clean the cached framebuffer pixels for a rectangle to the point of
+// coherency so VideoCore scanout observes them. Coordinates are in pixels.
+void fb_flush_rect(u32 x, u32 y, u32 w, u32 h)
+{
+    if (!fb_state.addr || w == 0 || h == 0)
+        return;
+
+    if (x >= fb_state.width || y >= fb_state.height)
+        return;
+
+    u32 x1 = x + w;
+    u32 y1 = y + h;
+    if (x1 > fb_state.width)
+        x1 = fb_state.width;
+    if (y1 > fb_state.height)
+        y1 = fb_state.height;
+
+    u64 line = fb_cache_line_size();
+    u64 bytes_per_px = (fb_state.depth + 7U) / 8U;
+    if (bytes_per_px == 0)
+        bytes_per_px = 4;
+
+    arch_dsb_sy();
+    for (u32 py = y; py < y1; py++)
+    {
+        u64 start = (u64)(fb_state.addr + (usize)py * fb_state.pitch + (usize)x * bytes_per_px);
+        u64 end = start + (u64)(x1 - x) * bytes_per_px;
+        u64 first = start & ~(line - 1);
+
+        for (u64 p = first; p < end; p += line)
+            asm volatile("dc cvac, %0" : : "r"(p) : "memory");
+    }
+    arch_dsb_sy();
+}
+
+void fb_flush_all(void)
+{
+    fb_flush_rect(0, 0, fb_state.width, fb_state.height);
+}
+
 void fb_draw_test_pattern(void)
 {
     if (!fb_state.addr)
@@ -112,7 +172,7 @@ void fb_draw_test_pattern(void)
     fb_fill_rect(24, 60, 120, 80, 0xFFEF4444);  // Red
     fb_fill_rect(164, 60, 120, 80, 0xFF22C55E); // Green
     fb_fill_rect(304, 60, 120, 80, 0xFF3B82F6); // Blue
-    arch_dsb_sy();
+    fb_flush_all();
 }
 
 const Framebuffer *fb_get_info(void)

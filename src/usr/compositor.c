@@ -58,7 +58,10 @@ typedef struct
 static FbInfo fb;
 static u8 *frontbuf;
 static u8 *backbuf;
-static DirtyRect dirty;
+static DirtyRect dirty;        // scene damage (windows/panel/content)
+static DirtyRect cursor_dirty; // cursor-only damage (old + new position)
+static DirtyRect paint_clip;
+static bool paint_clip_active;
 
 static u32 cursor_save[CUR_H][CUR_W];
 static bool cursor_saved = false;
@@ -94,7 +97,7 @@ static const u8 cursor_sprite[CUR_H][CUR_W] = {
     {0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0},
 };
 
-static void damage_add(int x0, int y0, int x1, int y1)
+static void damage_rect(DirtyRect *d, int x0, int y0, int x1, int y1)
 {
     if (x0 < 0)
         x0 = 0;
@@ -107,49 +110,144 @@ static void damage_add(int x0, int y0, int x1, int y1)
     if (x0 >= x1 || y0 >= y1)
         return;
 
-    if (!dirty.valid)
+    if (!d->valid)
     {
-        dirty.x0 = x0;
-        dirty.y0 = y0;
-        dirty.x1 = x1;
-        dirty.y1 = y1;
-        dirty.valid = true;
+        d->x0 = x0;
+        d->y0 = y0;
+        d->x1 = x1;
+        d->y1 = y1;
+        d->valid = true;
         return;
     }
-    if (x0 < dirty.x0)
-        dirty.x0 = x0;
-    if (y0 < dirty.y0)
-        dirty.y0 = y0;
-    if (x1 > dirty.x1)
-        dirty.x1 = x1;
-    if (y1 > dirty.y1)
-        dirty.y1 = y1;
+    if (x0 < d->x0)
+        d->x0 = x0;
+    if (y0 < d->y0)
+        d->y0 = y0;
+    if (x1 > d->x1)
+        d->x1 = x1;
+    if (y1 > d->y1)
+        d->y1 = y1;
+}
+
+static void damage_add(int x0, int y0, int x1, int y1)
+{
+    damage_rect(&dirty, x0, y0, x1, y1);
+}
+
+static void damage_cursor(int x, int y)
+{
+    damage_rect(&cursor_dirty, x, y, x + CUR_W, y + CUR_H);
+}
+
+static bool rects_intersect(int ax0, int ay0, int ax1, int ay1,
+                            int bx0, int by0, int bx1, int by1)
+{
+    return ax0 < bx1 && bx0 < ax1 && ay0 < by1 && by0 < ay1;
+}
+
+static void damage_window_at(int x, int y, int w, int h)
+{
+    if (w <= 0 || h <= 0)
+        return;
+    damage_add(x - BORDER_W, y - BORDER_W,
+               x + w + BORDER_W, y + h + TITLE_H + BORDER_W);
+}
+
+static void damage_window(int slot)
+{
+    if (!clients[slot].active)
+        return;
+    damage_window_at(clients[slot].x, clients[slot].y,
+                     clients[slot].w, clients[slot].h);
+}
+
+static void commit_rect(DirtyRect *r)
+{
+    if (!r->valid)
+        return;
+
+    for (int y = r->y0; y < r->y1; y++)
+    {
+        u32 *dst = (u32 *)(frontbuf + (u32)y * fb.pitch);
+        const u32 *src = (const u32 *)(backbuf + (u32)y * fb.pitch);
+        for (int x = r->x0; x < r->x1; x++)
+            dst[x] = src[x];
+    }
+
+    // frontbuf is a cacheable mmap now, so publish only the dirty rectangle.
+    fb_flush(r->x0, r->y0, r->x1 - r->x0, r->y1 - r->y0);
+    r->valid = false;
 }
 
 static void compositor_commit(void)
 {
-    if (!dirty.valid)
-        return;
-    for (int y = dirty.y0; y < dirty.y1; y++)
-    {
-        u32 *dst = (u32 *)(frontbuf + (u32)y * fb.pitch);
-        const u32 *src = (const u32 *)(backbuf + (u32)y * fb.pitch);
-        for (int x = dirty.x0; x < dirty.x1; x++)
-            dst[x] = src[x];
-    }
-    dirty.valid = false;
+    commit_rect(&dirty);
+    commit_rect(&cursor_dirty);
 }
 
 static void back_rect(int x, int y, int w, int h, u32 col)
 {
-    wl_buf_fill_rect((u32 *)backbuf, (int)(fb.pitch / 4), (int)fb.width, (int)fb.height, x, y, w, h, col);
-    damage_add(x, y, x + w, y + h);
+    int x0 = x;
+    int y0 = y;
+    int x1 = x + w;
+    int y1 = y + h;
+
+    if (x0 < 0)
+        x0 = 0;
+    if (y0 < 0)
+        y0 = 0;
+    if (x1 > (int)fb.width)
+        x1 = (int)fb.width;
+    if (y1 > (int)fb.height)
+        y1 = (int)fb.height;
+
+    if (paint_clip_active)
+    {
+        if (x0 < paint_clip.x0)
+            x0 = paint_clip.x0;
+        if (y0 < paint_clip.y0)
+            y0 = paint_clip.y0;
+        if (x1 > paint_clip.x1)
+            x1 = paint_clip.x1;
+        if (y1 > paint_clip.y1)
+            y1 = paint_clip.y1;
+    }
+
+    if (x0 >= x1 || y0 >= y1)
+        return;
+
+    wl_buf_fill_rect((u32 *)backbuf, (int)(fb.pitch / 4), (int)fb.width, (int)fb.height,
+                     x0, y0, x1 - x0, y1 - y0, col);
 }
 
 static void back_text(int x, int y, const char *s, u32 col)
 {
-    wl_buf_draw_str((u32 *)backbuf, (int)(fb.pitch / 4), (int)fb.width, (int)fb.height, x, y, s, col);
-    damage_add(x, y, x + (int)strlen(s) * (WL_GLYPH_W + 3), y + WL_GLYPH_H);
+    for (int i = 0; s[i]; i++)
+    {
+        int gx = x + i * (WL_GLYPH_W + 3);
+        int gy = y;
+
+        if (gx >= (int)fb.width || gy >= (int)fb.height)
+            break;
+
+        if (paint_clip_active &&
+            (gx + WL_GLYPH_W <= paint_clip.x0 || gx >= paint_clip.x1 ||
+             gy + WL_GLYPH_H <= paint_clip.y0 || gy >= paint_clip.y1))
+            continue;
+
+        u8 rows[7];
+        wl_get_glyph_rows(s[i], rows);
+        for (int r = 0; r < 7; r++)
+        {
+            for (int c = 0; c < 5; c++)
+            {
+                if (((rows[r] >> (4 - c)) & 1U) == 0)
+                    continue;
+                back_rect(gx + c * WL_FONT_SCALE, gy + r * WL_FONT_SCALE,
+                          WL_FONT_SCALE, WL_FONT_SCALE, col);
+            }
+        }
+    }
 }
 
 static void cursor_restore(void)
@@ -169,7 +267,7 @@ static void cursor_restore(void)
                 row[px] = cursor_save[r][c];
         }
     }
-    damage_add(cur_saved_x, cur_saved_y, cur_saved_x + CUR_W, cur_saved_y + CUR_H);
+    damage_cursor(cur_saved_x, cur_saved_y);
     cursor_saved = false;
 }
 
@@ -195,7 +293,7 @@ static void cursor_save_and_draw(int mx, int my)
     cur_saved_x = mx;
     cur_saved_y = my;
     cursor_saved = true;
-    damage_add(mx, my, mx + CUR_W, my + CUR_H);
+    damage_cursor(mx, my);
 }
 
 static void z_bring_to_front(int slot)
@@ -211,9 +309,15 @@ static void z_bring_to_front(int slot)
     }
     if (pos < 0 || pos == z_count - 1)
         return;
+
+    int old_top = z_order[z_count - 1];
     for (int i = pos; i < z_count - 1; i++)
         z_order[i] = z_order[i + 1];
     z_order[z_count - 1] = slot;
+
+    // Title bars change focus colour when z-order changes.
+    damage_window(old_top);
+    damage_window(slot);
 }
 
 static void z_remove(int slot)
@@ -423,21 +527,42 @@ static void draw_surface_window(int slot, bool focused)
 
     // Zero-copy blit directly from Client's shared memory pages into Backbuffer
     int cy0 = c->y + TITLE_H;
-    for (int py = 0; py < c->h; py++)
+    int x0 = c->x;
+    int x1 = c->x + c->w;
+    int y0 = cy0;
+    int y1 = cy0 + c->h;
+
+    if (x0 < 0)
+        x0 = 0;
+    if (x1 > (int)fb.width)
+        x1 = (int)fb.width;
+    if (y0 < PANEL_H)
+        y0 = PANEL_H;
+    if (y1 > (int)fb.height)
+        y1 = (int)fb.height;
+
+    if (paint_clip_active)
     {
-        int sy = cy0 + py;
-        if (sy < PANEL_H || sy >= (int)fb.height)
-            continue;
-        u32 *dst = (u32 *)(backbuf + (u32)sy * fb.pitch);
-        const u32 *src = c->shm_pixels + py * c->w;
-        for (int px = 0; px < c->w; px++)
-        {
-            int sx = c->x + px;
-            if (sx >= 0 && sx < (int)fb.width)
-                dst[sx] = src[px];
-        }
+        if (x0 < paint_clip.x0)
+            x0 = paint_clip.x0;
+        if (y0 < paint_clip.y0)
+            y0 = paint_clip.y0;
+        if (x1 > paint_clip.x1)
+            x1 = paint_clip.x1;
+        if (y1 > paint_clip.y1)
+            y1 = paint_clip.y1;
     }
-    damage_add(c->x, cy0, c->x + c->w, cy0 + c->h);
+
+    if (x0 >= x1 || y0 >= y1)
+        return;
+
+    for (int sy = y0; sy < y1; sy++)
+    {
+        u32 *dst = (u32 *)(backbuf + (u32)sy * fb.pitch);
+        const u32 *src = c->shm_pixels + (sy - cy0) * c->w;
+        for (int sx = x0; sx < x1; sx++)
+            dst[sx] = src[sx - c->x];
+    }
 }
 
 static void render_scene(u64 uptime_ms)
@@ -492,30 +617,43 @@ static void export_bmp_from_buf(const char *filename, const u8 *src_fb)
     hdr[35] = (u8)(pixel_bytes >> 8);
     hdr[36] = (u8)(pixel_bytes >> 16);
     hdr[37] = (u8)(pixel_bytes >> 24);
-    write(fd, hdr, 54);
 
-    static u8 bmp_chunk[32768];
+    // Keep every flush a multiple of the 4 KB FAT cluster size. The BMP
+    // header is folded into the first buffer, so the file offset stays
+    // cluster-aligned from the very first write and fat32_write() never has
+    // to read-modify-write a partial sector.
+    enum { BMP_CHUNK = 16 * 1024 };
+    static u8 bmp_chunk[BMP_CHUNK];
     u32 chunk_pos = 0;
+
+    for (int i = 0; i < 54; i++)
+        bmp_chunk[chunk_pos++] = hdr[i];
 
     for (int y = (int)h - 1; y >= 0; y--)
     {
-        if (chunk_pos + row_bytes > sizeof(bmp_chunk))
-        {
-            write(fd, bmp_chunk, chunk_pos);
-            chunk_pos = 0;
-        }
         const u32 *src = (const u32 *)(src_fb + (u32)y * fb.pitch);
-        u8 *dst = bmp_chunk + chunk_pos;
+
         for (u32 x = 0; x < w; x++)
         {
+            if (chunk_pos + 3 > sizeof(bmp_chunk))
+            {
+                write(fd, bmp_chunk, chunk_pos);
+                chunk_pos = 0;
+            }
             u32 argb = src[x];
-            dst[x * 3 + 0] = (u8)(argb & 0xFFU);
-            dst[x * 3 + 1] = (u8)((argb >> 8) & 0xFFU);
-            dst[x * 3 + 2] = (u8)((argb >> 16) & 0xFFU);
+            bmp_chunk[chunk_pos++] = (u8)(argb & 0xFFU);
+            bmp_chunk[chunk_pos++] = (u8)((argb >> 8) & 0xFFU);
+            bmp_chunk[chunk_pos++] = (u8)((argb >> 16) & 0xFFU);
         }
         for (u32 p = w * 3; p < row_bytes; p++)
-            dst[p] = 0;
-        chunk_pos += row_bytes;
+        {
+            if (chunk_pos == sizeof(bmp_chunk))
+            {
+                write(fd, bmp_chunk, chunk_pos);
+                chunk_pos = 0;
+            }
+            bmp_chunk[chunk_pos++] = 0;
+        }
     }
     if (chunk_pos > 0)
         write(fd, bmp_chunk, chunk_pos);
@@ -683,6 +821,10 @@ void _start(void)
     }
     printf("compositor: buffers allocated\n");
 
+    // First frame paints the whole screen; every later frame is clipped to
+    // the accumulated damage rectangle.
+    damage_add(0, 0, (int)fb.width, (int)fb.height);
+
     int mfd = open("/dev/mouse0", O_RDONLY | O_NONBLOCK);
     int kfd = open("/dev/console", O_RDONLY | O_NONBLOCK);
     printf("compositor: mouse fd=%d, kbd fd=%d\n", mfd, kfd);
@@ -704,6 +846,7 @@ void _start(void)
         if (up_ms / 1000ULL != last_sec)
         {
             last_sec = up_ms / 1000ULL;
+            damage_add(0, 0, (int)fb.width, PANEL_H);
             need_repaint = true;
         }
 
@@ -729,11 +872,19 @@ void _start(void)
                         clients[s].shm_id = req.c;
                         clients[s].shm_pixels = (u32 *)mapped;
                         strcpy(clients[s].title, req.title);
+                        damage_window(s);
                         need_repaint = true;
                     }
                 }
                 else if (req.opcode == WL_REQ_COMMIT)
                 {
+                    // Commit carries a surface-local damage rectangle.
+                    if (clients[s].active)
+                    {
+                        int dx = clients[s].x + req.a;
+                        int dy = clients[s].y + TITLE_H + req.b;
+                        damage_add(dx, dy, dx + req.c, dy + req.d);
+                    }
                     need_repaint = true;
                 }
                 else if (req.opcode == WL_REQ_DESTROY)
@@ -870,10 +1021,19 @@ void _start(void)
 
             if (drag_slot >= 0 && clients[drag_slot].active)
             {
+                int old_x = clients[drag_slot].x;
+                int old_y = clients[drag_slot].y;
+
                 clients[drag_slot].x = mx - drag_off_x;
                 clients[drag_slot].y = my - drag_off_y;
                 if (clients[drag_slot].y < PANEL_H)
                     clients[drag_slot].y = PANEL_H;
+
+                // Repaint only the old and new window bounds, not the screen.
+                damage_window_at(old_x, old_y,
+                                 clients[drag_slot].w, clients[drag_slot].h);
+                damage_window_at(clients[drag_slot].x, clients[drag_slot].y,
+                                 clients[drag_slot].w, clients[drag_slot].h);
                 need_repaint = true;
             }
             else if (z_count > 0)
@@ -893,8 +1053,63 @@ void _start(void)
 
         if (need_repaint)
         {
+            bool had_cursor = cursor_saved;
+            int old_cx = cur_saved_x;
+            int old_cy = cur_saved_y;
+
+            // Erase the old cursor. This records its rectangle in cursor_dirty,
+            // not in the scene damage rect.
             cursor_restore();
-            render_scene(up_ms);
+
+            if (dirty.valid)
+            {
+                paint_clip = dirty;
+
+                // If the scene changed under the old or new cursor position,
+                // include that cursor rectangle in the scene render so the
+                // background saved by cursor_save_and_draw() is fresh.
+                bool hit_old = had_cursor &&
+                               rects_intersect(dirty.x0, dirty.y0, dirty.x1, dirty.y1,
+                                               old_cx, old_cy, old_cx + CUR_W, old_cy + CUR_H);
+                bool hit_new = rects_intersect(dirty.x0, dirty.y0, dirty.x1, dirty.y1,
+                                               mx, my, mx + CUR_W, my + CUR_H);
+                if (hit_old || hit_new)
+                {
+                    if (had_cursor)
+                    {
+                        if (old_cx < paint_clip.x0)
+                            paint_clip.x0 = old_cx;
+                        if (old_cy < paint_clip.y0)
+                            paint_clip.y0 = old_cy;
+                        if (old_cx + CUR_W > paint_clip.x1)
+                            paint_clip.x1 = old_cx + CUR_W;
+                        if (old_cy + CUR_H > paint_clip.y1)
+                            paint_clip.y1 = old_cy + CUR_H;
+                    }
+                    if (mx < paint_clip.x0)
+                        paint_clip.x0 = mx;
+                    if (my < paint_clip.y0)
+                        paint_clip.y0 = my;
+                    if (mx + CUR_W > paint_clip.x1)
+                        paint_clip.x1 = mx + CUR_W;
+                    if (my + CUR_H > paint_clip.y1)
+                        paint_clip.y1 = my + CUR_H;
+
+                    if (paint_clip.x0 < 0)
+                        paint_clip.x0 = 0;
+                    if (paint_clip.y0 < 0)
+                        paint_clip.y0 = 0;
+                    if (paint_clip.x1 > (int)fb.width)
+                        paint_clip.x1 = (int)fb.width;
+                    if (paint_clip.y1 > (int)fb.height)
+                        paint_clip.y1 = (int)fb.height;
+                }
+
+                paint_clip_active = true;
+                render_scene(up_ms);
+                paint_clip_active = false;
+            }
+
             cursor_save_and_draw(mx, my);
             compositor_commit();
             need_repaint = false;
@@ -904,6 +1119,10 @@ void _start(void)
             cursor_restore();
             cursor_save_and_draw(mx, my);
             compositor_commit();
+        }
+        else
+        {
+            yield();
         }
     }
 

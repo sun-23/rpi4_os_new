@@ -38,6 +38,8 @@ typedef unsigned long long usize;
 #define SYS_shm_create 402
 #define SYS_shm_map 403
 #define SYS_shm_destroy 404
+#define SYS_fb_flush 405
+#define SYS_yield 406
 
 typedef struct
 {
@@ -72,6 +74,8 @@ typedef struct
 
 int fb_info(FbInfo *info);
 void *mmap(void *addr, usize length, int prot, int flags, int fd, u64 offset);
+int fb_flush(int x, int y, int w, int h);
+void yield(void);
 
 i64 read(int fd, void *buf, usize len);
 i64 write(int fd, const void *buf, usize len);

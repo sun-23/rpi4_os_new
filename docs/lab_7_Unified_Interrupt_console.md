@@ -117,8 +117,8 @@ void uart_handle_irq(void)
 1. **Define `IRQ_UART0` in `src/kernel/gic.h`:**
 ```c
 #define IRQ_UART0     153U // SPI 121 (32 + 121): BCM2711 PL011 UART0
-#define IRQ_PCIE_INTA 175U // SPI 143 (32 + 143): QEMU raspi4b legacy PCIe INTA
-#define IRQ_PCIE_MSI  180U // SPI 148 (32 + 148): BCM2711 PCIe MSI controller
+#define IRQ_PCIE_INTA 175U // SPI 143: active PCIe legacy INTA path (QEMU and Pi 4B)
+#define IRQ_PCIE_MSI  180U // SPI 148: compatibility only; endpoint MSI is disabled
 
 ```
 
@@ -126,9 +126,13 @@ void uart_handle_irq(void)
 2. **Enable & Handle `IRQ_UART0` in `src/kernel/gic.c`:**
 ```c
 // Inside gic_init_distributor():
+for (u32 i = 0; i < (lines + 15) / 16; i++)
+    device_put_u32(GICD_ICFGR + i * 4, 0); // level-sensitive (PCIe/UART)
+arch_dsb_sy();
+
 gic_enable_irq(IRQ_UART0, 0x01);     // Route PL011 UART0 RX/RT IRQ to Core 0
-gic_enable_irq(IRQ_PCIE_INTA, 0x01); // Route PCIe legacy INTA (QEMU) to Core 0
-gic_enable_irq(IRQ_PCIE_MSI, 0x01);  // Route BCM2711 PCIe MSI (Pi 4B) to Core 0
+gic_enable_irq(IRQ_PCIE_INTA, 0x01); // Active: PCIe legacy INTA
+gic_enable_irq(IRQ_PCIE_MSI, 0x01);  // Compatibility only; MSI disabled in pcie.c
 
 // Inside handle_irq_c():
 if (irq == IRQ_UART0)

@@ -65,8 +65,11 @@ victim: it writes a pixel to a framebuffer page whose PTE has disappeared.
 
 `sys_mmap()` (`src/kernel/syscall.c`) maps the framebuffer with
 `mappages(..., PTE_USER_DMA)` over `PGROUNDUP(total_size)` (2025 pages for
-1920×1080×4). I instrumented `sys_mmap()` to walk the resulting L3 table
-immediately after `mappages()`:
+1920×1080×4). **Current tree note:** this investigation used the original
+non-cacheable `PTE_USER_DMA` mapping. The framebuffer is now mapped with
+`PTE_USER_RW` (cacheable) and published with `SYS_fb_flush = 405`; the bug
+analysis below still explains the page-table/`fork()` lifecycle. I instrumented
+`sys_mmap()` to walk the resulting L3 table immediately after `mappages()`:
 
 ```
 dbg mmap: len=0x7e9000 total=0x7e9000 pa=0x3c100000 l3=0xffff00003adbc000 bad=0

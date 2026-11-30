@@ -444,11 +444,39 @@ static i64 sys_mmap(Trapframe *tf)
     u64 pa = PGROUNDDOWN(phys_base + offset);
     u64 va = USER_MMAP_BASE;
 
-    if (mappages(p->pagetable, va, map_len, pa, PTE_USER_DMA) < 0)
+    // Cacheable mapping: user writes are fast, then SYS_fb_flush cleans the
+    // dirty rectangle before VideoCore scanout.
+    if (mappages(p->pagetable, va, map_len, pa, PTE_USER_RW) < 0)
         return -1;
 
     arch_tlbi_vmalle1is();
     return (i64)va;
+}
+
+// SYS_fb_flush(x, y, w, h): clean the framebuffer cache lines for the
+// rectangle that was just composed.
+static i64 sys_fb_flush(Trapframe *tf)
+{
+    int x = (int)tf->regs[0];
+    int y = (int)tf->regs[1];
+    int w = (int)tf->regs[2];
+    int h = (int)tf->regs[3];
+
+    if (x < 0)
+    {
+        w += x;
+        x = 0;
+    }
+    if (y < 0)
+    {
+        h += y;
+        y = 0;
+    }
+    if (w <= 0 || h <= 0)
+        return 0;
+
+    fb_flush_rect((u32)x, (u32)y, (u32)w, (u32)h);
+    return 0;
 }
 
 void handle_sync_c(Trapframe *tf)
@@ -550,6 +578,13 @@ void handle_sync_c(Trapframe *tf)
             break;
         case SYS_shm_destroy:
             ret = sys_shm_destroy((int)tf->regs[0]);
+            break;
+        case SYS_fb_flush:
+            ret = sys_fb_flush(tf);
+            break;
+        case SYS_yield:
+            yield();
+            ret = 0;
             break;
         default:
             kprintf("syscall: unknown sysnum %llu (pid %d)\n", num, myproc()->pid);

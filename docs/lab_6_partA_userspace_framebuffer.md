@@ -1,11 +1,13 @@
-Since no file-creation tool is active in this environment, here is the complete `lab6.md` tutorial explaining how **Lab 6 Option A (`/dev/fb0` & `SYS_mmap` Userspace Framebuffer)** works under the hood—from VideoCore GPU memory allocation and AArch64 Stage 1 non-cacheable page attributes down to zero-copy EL0 rendering and safe process teardown:
+This is the complete tutorial for **Lab 6 Option A (`/dev/fb0` & `SYS_mmap` Userspace Framebuffer)**: from VideoCore GPU memory allocation and AArch64 Stage 1 cacheable page attributes to dirty-rect rendering, `SYS_fb_flush`, and safe process teardown.
 
 
 # Lab 6 (Option A): How Userspace Framebuffer Mapping (`/dev/fb0` & `SYS_mmap`) Works
 
 In Lab 2, the kernel initialized the Raspberry Pi 4B VideoCore HDMI framebuffer (`fb_state`) and drew pixels directly from **EL1** (`TTBR1_EL1`). Requiring a `svc #0` syscall for every pixel or rectangle from user space (**EL0**) would introduce massive trap overhead.
 
-Lab 6 Option A solves this using **zero-copy memory-mapped device I/O**: the kernel exposes `/dev/fb0` through the VFS descriptor table (`FD_FB0`), reports display geometry via `SYS_fb_info (401)`, and maps the physical VideoCore framebuffer pages directly into the user process's **`TTBR0_EL1`** address space via `SYS_mmap (222)`. Once mapped, EL0 code writes 32-bit `ARGB` pixels straight to RAM at native memory bandwidth.
+Lab 6 Option A solves this using **zero-copy memory-mapped device I/O**: the kernel exposes `/dev/fb0` through the VFS descriptor table (`FD_FB0`), reports display geometry via `SYS_fb_info (401)`, and maps the physical VideoCore framebuffer pages directly into the user process's **`TTBR0_EL1`** address space via `SYS_mmap (222)`.
+
+The current implementation maps the framebuffer **cacheable** (`PTE_USER_RW`, `MT_NORMAL`) and exposes `SYS_fb_flush (405)` so the compositor can clean only the dirty rectangle with `dc cvac` before VideoCore scanout. The compositor also keeps damage rectangles, so a window drag or terminal update no longer repaints and copies the whole 1920×1080 screen.
 
 ---
 
@@ -24,31 +26,34 @@ On the BCM2711 SoC (1 GB RAM configuration), physical SDRAM (`0x0000_0000` – `
          ▲                                                  ▲
          │ Mapped in TTBR1_EL1 (Boot: kvm_init)             │ Mapped in TTBR0_EL1 (SYS_mmap)
          │ VA: 0xFFFF_0000_3E40_2000                        │ VA: 0x0000_0000_4000_0000
-         │ Attr: PTE_KERN_DMA (MT_NORMAL_NC)                │ Attr: PTE_USER_DMA (MT_NORMAL_NC)
+         │ Attr: PTE_KERN_RAM (MT_NORMAL, after remap)      │ Attr: PTE_USER_RW (MT_NORMAL)
 
 ```
 
 1. **Mailbox Allocation (`fb_init` in `fb.c`):** During boot, the kernel queries VideoCore via `MBOX_CH_PROP` (`0xFE00B880`), receiving a 32-bit bus address (`mbox_buf[23]`). Masking off the top two cache-alias bits (`bus_addr & 0x3FFFFFFF`) yields the ARM physical address (`fb_phys`), stored in `fb_state.addr` as `P2V(fb_phys)`.
-2. **Kernel Direct Map (`kvm_init` in `vm.c`):** The range `[PHYSTOP, RAM_END)` (`0x3B00_0000` – `0x4000_0000`) is mapped in `TTBR1_EL1` with `PTE_KERN_DMA` (`MT_NORMAL_NC`).
-3. **User Space Map (`sys_mmap` in `syscall.c`):** When an EL0 process calls `mmap()` on an open `/dev/fb0` descriptor, `mappages()` builds Level 1–3 page tables inside the process's private `p->pagetable` (`TTBR0_EL1`), translating virtual range `[0x4000_0000, 0x4000_0000 + map_len)` directly to `[fb_phys, fb_phys + map_len)`.
+2. **Kernel Direct Map (`kvm_init` in `vm.c`):** The range `[PHYSTOP, RAM_END)` (`0x3B00_0000` – `0x4000_0000`) starts as `PTE_KERN_DMA` (`MT_NORMAL_NC`). `fb_init()` then calls `kvm_remap_ram()` to re-map only the allocated framebuffer range as `PTE_KERN_RAM` (`MT_NORMAL`, cacheable), so `fb_flush_rect()` can clean it by kernel virtual address.
+3. **User Space Map (`sys_mmap` in `syscall.c`):** When an EL0 process calls `mmap()` on an open `/dev/fb0` descriptor, `mappages()` builds Level 1–3 page tables inside the process's private `p->pagetable` (`TTBR0_EL1`), translating virtual range `[0x4000_0000, 0x4000_0000 + map_len)` directly to `[fb_phys, fb_phys + map_len)` with `PTE_USER_RW` (cacheable).
 
 ---
 
-## 2. Why `PTE_USER_DMA` (`MT_NORMAL_NC`) Is Critical
+## 2. Cacheable Mapping + Explicit Dirty-Rect Flush
 
-If `/dev/fb0` were mapped with standard `PTE_USER_RW` (`MT_NORMAL`, Write-Back Cacheable), EL0 pixel stores (`row[x] = argb`) would sit in the Cortex-A72 L1/L2 data caches until evicted, causing severe tearing, missing frames, or stale pixels on the HDMI display controller (which reads physical DRAM directly via DMA).
+The original design mapped `/dev/fb0` as `PTE_USER_DMA` (`MT_NORMAL_NC`) so EL0 stores reached DRAM immediately. That is correct but slow: every pixel write bypasses L1/L2, and a 1920×1080 software composition copies about 8.3 MB through non-cacheable memory.
 
-Instead, `vm.h` defines **`PTE_USER_DMA`**:
+The current design uses **`PTE_USER_RW` (`MT_NORMAL`, Write-Back Cacheable)** and publishes frames explicitly:
 
 ```c
-#define PTE_USER_DMA (PTE_VALID | PTE_PAGE | PTE_AF | PTE_SH_OUTER | \
-                      PTE_AP_RW_ALL | PTE_NG | PTE_PXN | PTE_UXN | PTE_ATTR_IDX(MT_NORMAL_NC))
-
+#define PTE_USER_RW (PTE_VALID | PTE_PAGE | PTE_AF | PTE_SH_INNER | \
+                     PTE_AP_RW_ALL | PTE_NG | PTE_PXN | PTE_UXN | PTE_ATTR_IDX(MT_NORMAL))
 ```
 
-* **`PTE_ATTR_IDX(MT_NORMAL_NC)` (`MAIR_EL1` Index 1 = `0x44`):** Marks the pages as **Normal Non-Cacheable**. Stores bypass L1/L2 caches and merge into the write-combining buffer straight to DRAM, while still allowing fast unaligned and 32-bit/64-bit burst writes (unlike `Device-nGnRnE`, which forbids unaligned accesses and write-combining).
-* **`PTE_AP_RW_ALL` & `PTE_NG`:** Grants read/write permission to EL0 (`AP[2:1] = 0b01`) and marks the TLB entries **Non-Global** so they belong exclusively to the mapping process's `TTBR0_EL1`.
-* **`PTE_PXN | PTE_UXN`:** Prevents instruction fetch/execution from framebuffer memory.
+* EL0 writes pixels at cached CPU speed.
+* `compositor_commit()` copies only the accumulated dirty rectangle from the backbuffer to the framebuffer.
+* It then calls `SYS_fb_flush (405)`, which runs `fb_flush_rect()` in the kernel.
+* `fb_flush_rect()` executes `dc cvac` over the cache lines covering that rectangle and `dsb sy`, making the pixels visible to VideoCore scanout.
+* The kernel direct-map alias is re-mapped cacheable with `kvm_remap_ram()`, so the clean operates on the same physical lines used by the user mapping.
+
+This removes the per-pixel non-cacheable penalty while still avoiding full-screen cache maintenance. The compositor's damage tracking (see `docs/lab_6_partA_userspace_framebuffer.md` and `src/usr/compositor.c`) keeps both the copy and the `dc cvac` range small.
 
 ---
 
@@ -74,8 +79,9 @@ Because physical displays and QEMU windows can vary in resolution and row paddin
 `fbdemo.elf` invokes `mmap(0, info.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)` via `syscall6()` (passing arguments in `x0`–`x5` and `222` in `x8`):
 
 1. **Validation:** `sys_mmap()` verifies `p->ofile[fd]->type == FD_FB0` and ensures `offset + map_len <= PGROUNDUP(total_size)` so an unprivileged process cannot map arbitrary physical memory beyond the framebuffer.
-2. **Page Table Installation:** Computes `pa = PGROUNDDOWN(V2P((u64)fb->addr) + offset)` and calls `mappages(p->pagetable, USER_MMAP_BASE, map_len, pa, PTE_USER_DMA)`.
+2. **Page Table Installation:** Computes `pa = PGROUNDDOWN(V2P((u64)fb->addr) + offset)` and calls `mappages(p->pagetable, USER_MMAP_BASE, map_len, pa, PTE_USER_RW)`.
 3. **TLB Invalidation:** Executes `arch_tlbi_vmalle1is()` so the MMU immediately sees the newly valid Level 3 PTEs upon `eret` to EL0, returning `0x40000000` in `x0`.
+4. **Publishing a Frame (`SYS_fb_flush = 405`):** After copying the dirty rectangle into the mapped framebuffer, user space calls `fb_flush(x, y, w, h)`. The kernel clamps the rectangle, calls `fb_flush_rect()`, cleans the corresponding cache lines with `dc cvac`, and executes `dsb sy` before returning. VideoCore then observes the new pixels on the next scanout.
 
 ---
 

@@ -88,3 +88,31 @@ In `src/kernel/boot.S`, initialize `SCTLR_EL1` to `0` (MMU off, caches off, alig
 * **Garbled characters on UART:** Either `dtoverlay=disable-bt` is missing (causing Mini UART clock drift with core frequency) or `init_uart_clock=48000000` is missing from `config.txt`.
 * **Serial prints `booted at EL1`, then hangs at `fb_init`:** Ensure `hdmi_force_hotplug=1` is in `config.txt`, `mbox_buf` is 16-byte aligned (`__attribute__((aligned(16)))`), and `Kernel` image + `.bss` does not collide with VideoCore GPU memory (default GPU split leaves `0x00000000`–`0x3B400000` safe for ARM).
 * **Immediate `[SYNC EXCEPTION]` with `EC=0x25` (Data Abort):** An unaligned memory access occurred before the MMU was turned on, or a peripheral address was accessed outside `0xFE000000`–`0xFF850000` (e.g., if `arm_peri_high=1` was accidentally set in `config.txt`, which moves peripherals to `0x47E000000`).
+---
+
+## 6. Current Driver Status on Physical Pi 4B
+
+The eMMC, PCIe/xHCI, and display paths have been aligned with Circle's real-hardware sequences. After flashing a freshly generated `build/sd.img`, the serial log should show:
+
+```text
+emmc: trying EMMC2 at phys 0xFE340000
+emmc2: base clock=... Hz, caps=...
+emmc2: caps=... adma2=on
+emmc2: SD card ready (RCA=..., SDHC/SDXC or SDSC)
+emmc: using EMMC2 base 0xffff0000fe340000
+fat32: mounted (...)
+pcie: link up! endpoint 01:00.0 VID=0x1106 DID=0x3483
+pcie: after xhci reset VID=0x1106 DID=0x3483
+xhci: port ... connected
+xhci: enumerated USB HID Keyboard ...
+xhci: enumerated USB HID Mouse ...
+fb: ... (cacheable)
+compositor: starting...
+```
+
+Key points:
+
+* **eMMC:** The Pi 4 SD slot is EMMC2 (`0xFE340000`). If the log says `EMMC2 failed` and falls back to `0xFE300000`, the SD card will not work; investigate the EMMC2 power/clock/CMD sequence rather than the fallback. ADMA2 should normally be reported as `on`; the PIO fallback is used if the controller does not advertise it.
+* **PCIe/xHCI:** The VL805 is `VID=0x1106 DID=0x3483`. The mailbox firmware reset must run before BAR0 programming. USB interrupts use legacy **INTA** (INTID 175) on Pi 4; QEMU uses the same path in this tree. `gic_init_distributor()` explicitly sets `GICD_ICFGR` to **level-sensitive** for PCIe INTA. `xhci_ack_interrupts()` clears all set `USBSTS` sources (not only `EINT`), and `xhci_poll()` re-checks the event ring after the ACK. Missing any of these can make the mouse stop after the first click because the level interrupt is never deasserted or the press/release TRB pair is stranded.
+* **Display:** `fb_init()` re-maps the framebuffer cacheable. The compositor publishes frames with `SYS_fb_flush`, so the full-screen 8.3 MB non-cacheable copy is gone. Window drags and terminal updates repaint only their damage rectangles.
+* **SD image:** Regenerate it with `make sd` after any user-space change. A card that experienced the earlier FAT32 concurrency crashes may still contain cross-linked clusters and should be reflashed or reformatted.

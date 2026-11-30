@@ -60,6 +60,23 @@ bool mbox_call(u32 *buf, u8 channel)
     }
 }
 
+u32 mbox_get_clock_rate(u32 clock_id)
+{
+    u32 __attribute__((aligned(16))) buf[8];
+    buf[0] = 8 * 4;
+    buf[1] = MBOX_REQUEST;
+    buf[2] = TAG_GET_CLOCK_RATE;
+    buf[3] = 8;
+    buf[4] = 8;
+    buf[5] = clock_id;
+    buf[6] = 0;
+    buf[7] = TAG_LAST;
+
+    if (!mbox_call(buf, MBOX_CH_PROP))
+        return 0;
+    return buf[6];
+}
+
 bool mbox_notify_xhci_reset(u32 bdf_addr)
 {
     u32 __attribute__((aligned(16))) buf[8];

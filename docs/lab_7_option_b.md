@@ -24,27 +24,26 @@ Lab 7 Option B upgrades the `xv6-rpi4` PCIe/xHCI/USB-HID stack from timer-polled
 | xHCI Host Controller Driver (xhci.c, xhci.h)                                |
 |   TRB_TYPE_TRANSFER_EVT (32) -> decode report + re-arm Interrupt IN ring    |
 |   TRB_TYPE_PORT_CHG_EVT (34) -> hot-plug attach (PR -> setup) / detach      |
-|   xhci_ack_interrupts()      -> clear USBSTS.EINT & IMAN.IP (RW1C)          |
+|   xhci_ack_interrupts()      -> clear all set USBSTS bits + IMAN.IP        |
+|   xhci_poll()                -> re-check event ring after ACK               |
 +-----------------------------------------------------------------------------+
                                       ^
                                       | GIC-400 Distributor & CPU Interface
 +-----------------------------------------------------------------------------+
 | Interrupt Controller & PCIe Root Complex (gic.h, gic.c, pcie.c)             |
-|   QEMU raspi4b: Legacy PCIe INTA -> GIC SPI 143 (INTID 175)                 |
-|   Real Pi 4B:   BCM2711 PCIe MSI -> GIC SPI 148 (INTID 180) + pcie_msi_ack()|
+|   QEMU raspi4b and real Pi 4B: Legacy PCIe INTA -> GIC SPI 143 (INTID 175)  |
+|   GICD_ICFGR: level-sensitive trigger mode                                  |
 +-----------------------------------------------------------------------------+
 
 ```
 
 ### How Hardware vs. QEMU Interrupt Routing Differs
 
-* **Real Raspberry Pi 4B (BCM2711 + VIA VL805):** Inbound PCIe MSI memory writes to `0xFFFFFFF0` trigger the BCM2711 PCIe Root Complex MSI controller, raising **GIC-400 SPI 148 (`INTID 180`)**.
-
-
-* **QEMU `raspi4b` (`qemu-xhci` with `msi=off,msix=off`):** QEMU's `bcm2838` PCIe bridge does not forward MSI writes into GIC SPI 148, so `qemu-xhci` asserts legacy level-triggered **PCIe INTA**, which maps to **GIC-400 SPI 143 (`INTID 175`)**.
-
-
-* **Unified Handler:** Enabling and handling **both** `IRQ_PCIE_INTA` (`175`) and `IRQ_PCIE_MSI` (`180`) in `gic.c` allows the exact same `kernel8.img` binary to run interrupt-driven in QEMU and on physical Raspberry Pi 4B silicon without timer-tick polling.
+* **Real Raspberry Pi 4B (BCM2711 + VIA VL805):** The current tree uses legacy **PCIe INTA**, matching Circle’s `CXHCIDevice`. Endpoint MSI is explicitly disabled and `PCI_INTERRUPT_PIN` is forced to 1, so INTA is delivered on **GIC-400 SPI 143 (`INTID 175`)**. This also avoids the BCM2711 requirement that the MSI target address stay outside the inbound DMA window.
+* **QEMU `raspi4b` (`qemu-xhci` with `msi=off,msix=off`):** `qemu-xhci` asserts the same legacy level-triggered **PCIe INTA** (`INTID 175`).
+* **GIC trigger mode:** `gic_init_distributor()` explicitly writes `GICD_ICFGR` to select **level-sensitive** mode for all implemented interrupts. PCIe INTA is a level line; leaving the GIC at an edge-triggered reset value can make the first click/report consume the only edge and freeze the mouse.
+* **Interrupt ACK:** `xhci_ack_interrupts()` reads `USBSTS` and writes back **all set bits** (`status | EINT`), not just `EINT`, because `PCD`, `HSE`, `HCE`, and the other RW1C sources can keep the level-triggered line asserted. It then clears `IMAN.IP` and executes `dsb sy`.
+* **Event-ring re-check:** `xhci_poll()` processes events, ACKs, and re-checks the event ring before returning. A click generates press and release reports back-to-back; if the release event lands during the ACK window, clearing `EINT` without processing it would strand the TRB and leave the interrupt endpoint unarmed.
 
 
 
@@ -52,7 +51,7 @@ Lab 7 Option B upgrades the `xv6-rpi4` PCIe/xHCI/USB-HID stack from timer-polled
 
 ## 2. Step-by-Step Implementation Guide
 
-### Step 1: Dual PCIe Interrupt Routing in GIC-400 (`gic.h` & `gic.c`)
+### Step 1: PCIe INTA Routing & GIC Level-Trigger Setup (`gic.h` & `gic.c`)
 
 1. **Define Both PCIe Interrupt IDs (`src/kernel/gic.h`):**
 ```c
@@ -63,11 +62,9 @@ Lab 7 Option B upgrades the `xv6-rpi4` PCIe/xHCI/USB-HID stack from timer-polled
 ```
 
 
-2. **Enable Both SPIs & Dispatch `xhci_poll()` (`src/kernel/gic.c`):**
-* Enable `IRQ_PCIE_INTA` and `IRQ_PCIE_MSI` targeting Core 0 (`0x01`) inside `gic_init_distributor()`.
-
-
-* Acknowledge MSI status via `pcie_msi_ack()` when `irq == IRQ_PCIE_MSI`, call `xhci_poll()` for both `175` and `180` **before** writing `GICC_EOIR` (so level-triggered INTA deasserts at the xHCI controller before GIC end-of-interrupt), and remove `xhci_poll()` from the timer tick:
+2. **Enable INTA (and the compatibility MSI SPI) & Dispatch `xhci_poll()` (`src/kernel/gic.c`):**
+* Enable `IRQ_PCIE_INTA` targeting Core 0 (`0x01`) inside `gic_init_distributor()`. `IRQ_PCIE_MSI` remains enabled only as a compatibility path; `pcie.c` disables endpoint MSI, so INTA is the active source on QEMU and Pi 4B.
+* Set `GICD_ICFGR` to level-sensitive, call `xhci_poll()` **before** writing `GICC_EOIR`, and keep `xhci_poll()` out of the timer tick:
 
 
 
@@ -89,8 +86,15 @@ void gic_init_distributor(void)
         GICD_ITARGETSR[i] = 0x01;
     }
 
-    gic_enable_irq(IRQ_PCIE_INTA, 0x01); // Route PCIe legacy INTA (SPI 143, QEMU) to Core 0
-    gic_enable_irq(IRQ_PCIE_MSI, 0x01);  // Route BCM2711 PCIe MSI (SPI 148, Pi 4B) to Core 0
+    // PCIe INTA and UART are level-triggered. Circle selects level mode for
+    // every interrupt; leaving ICFGR at reset can break INTA after the first
+    // edge.
+    for (u32 i = 0; i < (lines + 15) / 16; i++)
+        device_put_u32(GICD_ICFGR + i * 4, 0);
+    arch_dsb_sy();
+
+    gic_enable_irq(IRQ_PCIE_INTA, 0x01); // Active path: PCIe legacy INTA (INTID 175)
+    gic_enable_irq(IRQ_PCIE_MSI, 0x01);  // Kept enabled for compatibility; MSI is disabled below
     device_put_u32(GICD_CTLR, 1);
     arch_dsb_sy();
 }
@@ -124,26 +128,20 @@ void handle_irq_c(void)
 
 ---
 
-### Step 2: PCIe INTx Unmasking & BCM2711 MSI Target (`pcie.h` & `pcie.c`)
+### Step 2: PCIe INTx Unmasking & MSI Disable (`pcie.h` & `pcie.c`)
 
 1. **Clear INTx Disable Bit (Bit 10) in PCI Command Register (`src/kernel/pcie.c`):**
-* When assigning BAR0 and enabling Bus Master + Memory Space on `01:00.0`, explicitly clear bit 10 (`Interrupt Disable`) so legacy INTA signaling is permitted when MSI is disabled:
-
-
-
+* When assigning BAR0 and enabling Bus Master + Memory Space on `01:00.0`, explicitly clear bit 10 (`Interrupt Disable`) so legacy INTA signaling is permitted:
 
 ```c
 u32 cmd = pci_cfg_read32(VL805_BUS, VL805_DEV, VL805_FN, 0x04);
 pci_cfg_write32(VL805_BUS, VL805_DEV, VL805_FN, 0x04, (cmd & ~(1U << 10)) | 0x06U);
-
 ```
 
-
-2. **Configure BCM2711 MSI Controller & Endpoint Capability (`src/kernel/pcie.c`):**
-* Program `PCIE_MISC_MSI_BAR_CONFIG_LO/HI` to `0xFFFFFFF0`, set `PCIE_MISC_MSI_DATA_CONFIG` to `0xFFE06540`, unmask `PCIE_MSI_INTR2_MASK_CLR`, and walk the PCI capability list (`Cap ID = 0x05`) to enable MSI if exposed by the endpoint.
-
-
-* Export `void pcie_msi_ack(void);` in `pcie.h` to read and clear `PCIE_MSI_INTR2_STATUS`.
+2. **Force INTA and Disable Endpoint MSI (`src/kernel/pcie.c`):**
+* If `PCI_INTERRUPT_PIN` (config offset `0x3C`, bits 15:8) is zero, set it to 1 so the endpoint can assert INTA.
+* Walk the PCI capability list and clear the MSI Enable bit (cap ID `0x05`, Message Control bit 0). The current xHCI path intentionally uses INTA on both QEMU and Pi 4B, matching Circle.
+* `pcie_msi_ack()` remains available for the compatibility IRQ 180 path but is not used when the endpoint has MSI disabled.
 
 
 
@@ -201,32 +199,33 @@ bool mouse_read_event(MouseEvent *out, bool nonblock)
 
 ### Step 4: xHCI Interrupt Clearing & Runtime USB Hot-Plug (`xhci.c`)
 
-Four hardware register subtleties in `src/kernel/xhci.c` ensure interrupt storms, port disables, and DMA leaks cannot occur:
+Five hardware/software subtleties in `src/kernel/xhci.c` ensure interrupt storms, port disables, and DMA leaks cannot occur:
 
-1. **Clear `USBSTS.EINT` & `IMAN.IP` (`xhci_ack_interrupts()`):**
-* Both `USBSTS.EINT` (bit 3) and Interrupter 0's `IMAN.IP` (bit 0) are Read/Write-1-to-Clear (`RW1C`). Calling `xhci_ack_interrupts()` at the end of `xhci_init()` and `xhci_poll()` deasserts level-triggered INTA cleanly:
-
-
-
+1. **Clear all set `USBSTS` sources and `IMAN.IP` (`xhci_ack_interrupts()`):**
+* `EINT` is not the only RW1C source that can hold level-triggered INTA high. `PCD`, `HSE`, `HCE`, `SRE`, `SSS`, and `RSS` also assert the interrupt line. The driver reads `USBSTS`, writes back every set bit, clears `IMAN.IP`, and executes `dsb sy` so the deassertion reaches the controller before GIC `EOI`:
 
 ```c
 static inline void xhci_ack_interrupts(void)
 {
     u64 ir0 = xhci.rt_base + 0x20UL;
-    device_put_u32(xhci.op_base + XHCI_OP_USBSTS, USBSTS_EINT);
-    device_put_u32(ir0 + 0x00UL, (1U << 1) | 1U); // IE=1, clear IP (RW1C)
+    u32 status = device_get_u32(xhci.op_base + XHCI_OP_USBSTS);
+    device_put_u32(xhci.op_base + XHCI_OP_USBSTS, status | USBSTS_EINT);
+    device_put_u32(ir0 + 0x00UL, (1U << 1) | 1U); // IE=1, clear IP
+    arch_dsb_sy();
 }
-
 ```
 
+2. **Re-check the Event Ring after ACK (`xhci_poll()`):**
+* A mouse click produces a press report and a release report back-to-back. Process all visible events, ACK, then check whether another event arrived during the ACK window. If so, process and ACK again before returning. Otherwise the release TRB can be stranded and the interrupt endpoint left with no armed transfer.
 
-2. **Preserve `PORTSC` Without Clearing `PORTSC.PED` (`PORTSC_PRESERVE_MASK`):**
+
+3. **Preserve `PORTSC` Without Clearing `PORTSC.PED` (`PORTSC_PRESERVE_MASK`):**
 * In xHCI `PORTSC`, bit 1 (`PORTSC_PED`, Port Enabled/Disabled) is **RW1CS**—writing a `1` back to bit 1 immediately disables the port! Define `PORTSC_PRESERVE_MASK (~(PORTSC_W1C_MASK | PORTSC_PED))` and mask `sc` with it on every `PORTSC` write.
 
 
 
 
-3. **Two-Phase Hot-Plug State Machine (`TRB_TYPE_PORT_CHG_EVT = 34`):**
+4. **Two-Phase Hot-Plug State Machine (`TRB_TYPE_PORT_CHG_EVT = 34`):**
 * **Detach (`CCS == 0`):** Call `xhci_teardown_port(port_id)`, mark `dev->active = false`, and enqueue `TRB_TYPE_DISABLE_SLOT` (`10`).
 
 
@@ -238,7 +237,7 @@ static inline void xhci_ack_interrupts(void)
 
 
 
-4. **Accurate HID Transfer Length (`xhci_handle_hid_transfer()`):**
+5. **Accurate HID Transfer Length (`xhci_handle_hid_transfer()`):**
 * Compute `actual_len` from `dev->intr_mps` (`4` bytes for QEMU `usb-mouse`) minus the TRB residual (`ev->status & 0xFFFFFFU`), and re-arm the Interrupt IN TRB with `xfer_len`.
 
 

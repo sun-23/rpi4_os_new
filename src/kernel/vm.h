@@ -73,3 +73,4 @@ int mappages(pagetable_t pt, u64 va, u64 size, u64 pa, u64 perm);
 u64 *walk(pagetable_t pt, u64 va, bool alloc);
 u64 walkaddr(pagetable_t pt, u64 va);
 void kvm_remap_nocache(u64 pa, u64 size);
+void kvm_remap_ram(u64 pa, u64 size);

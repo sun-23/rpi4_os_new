@@ -298,8 +298,10 @@ static int uvm_copy_tree(pagetable_t src, pagetable_t dst, int level, u64 va_pre
             //     src[i] = pa | perm;
             // }
             
-            // ข้ามการทำ Copy-on-Write สำหรับช่วง virtual address ของ Shared Memory (0x50000000ULL – 0x70000000ULL) โดยคงสิทธิ์ PTE_AP_RW_ALL เดิมไว้
-            bool is_shm = (va >= 0x50000000ULL && va < 0x70000000ULL);
+            // Keep shared mappings (shm at 0x60000000 and the framebuffer
+            // mmap at 0x40000000) writable in both parent and child instead
+            // of turning them into private CoW copies.
+            bool is_shm = (va >= 0x40000000ULL && va < 0x70000000ULL);
             if (!is_shm && (perm & (3ULL << 6)) == PTE_AP_RW_ALL)
             {
                 perm = (perm & ~(3ULL << 6)) | PTE_AP_RO_ALL | PTE_COW;

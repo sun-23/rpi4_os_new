@@ -52,6 +52,16 @@ void *mmap(void *addr, usize length, int prot, int flags, int fd, u64 offset)
     return (res < 0) ? (void *)-1 : (void *)res;
 }
 
+int fb_flush(int x, int y, int w, int h)
+{
+    return (int)syscall6(SYS_fb_flush, (u64)x, (u64)y, (u64)w, (u64)h, 0, 0);
+}
+
+void yield(void)
+{
+    syscall3(SYS_yield, 0, 0, 0);
+}
+
 i64 read(int fd, void *buf, usize len) { return syscall3(63, (u64)fd, (u64)buf, len); }
 i64 write(int fd, const void *buf, usize len) { return syscall3(64, (u64)fd, (u64)buf, len); }
 int open(const char *path, int flags) { return (int)syscall3(56, (u64)-100, (u64)path, (u64)flags); }

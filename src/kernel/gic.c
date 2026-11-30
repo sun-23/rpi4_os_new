@@ -37,6 +37,14 @@ void gic_init_distributor(void)
         GICD_ITARGETSR[i] = 0x01; // Default route SPIs to Core 0
     }
 
+    // Configure every interrupt as level-sensitive (ICFGR bit[1] = 0 per IRQ).
+    // The BCM2711 PCIe INTA line and PL011 UART are level-triggered. If the
+    // GIC keeps an edge-triggered reset value, the first click/mouse report can
+    // consume the only edge and later reports are never delivered.
+    for (u32 i = 0; i < (lines + 15) / 16; i++)
+        device_put_u32(GICD_ICFGR + i * 4, 0);
+    arch_dsb_sy();
+
     gic_enable_irq(IRQ_UART0, 0x01);     // Route PL011 UART0 RX/RT IRQ (SPI 121) to Core 0
     gic_enable_irq(IRQ_PCIE_INTA, 0x01); // Route PCIe legacy INTA (SPI 143, QEMU) to Core 0
     gic_enable_irq(IRQ_PCIE_MSI, 0x01);  // Route BCM2711 PCIe MSI (SPI 148, real Pi 4B) to Core 0

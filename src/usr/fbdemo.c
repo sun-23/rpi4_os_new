@@ -68,6 +68,7 @@ void _start(void)
 
     // Draw dark slate background + animated bouncing square directly from EL0
     fill_rect(fb, &info, 0, 0, info.width, info.height, 0xFF0F172A);
+    fb_flush(0, 0, (int)info.width, (int)info.height);
 
     int bx = 100, by = 100;
     int vx = 6, vy = 5;
@@ -75,6 +76,9 @@ void _start(void)
 
     for (int frame = 0; frame < 600; frame++)
     {
+        int old_bx = bx;
+        int old_by = by;
+
         // Erase old box
         fill_rect(fb, &info, (int)bx, (int)by, box_sz, box_sz, 0xFF0F172A);
 
@@ -104,6 +108,9 @@ void _start(void)
         // Draw new box with shifting accent color
         u32 color = 0xFF38BDF8 ^ ((u32)frame << 10);
         fill_rect(fb, &info, (u32)bx, (u32)by, box_sz, box_sz, color);
+
+        fb_flush(old_bx, old_by, box_sz, box_sz);
+        fb_flush(bx, by, box_sz, box_sz);
 
         for (volatile int d = 0; d < 400000; d++)
         {
