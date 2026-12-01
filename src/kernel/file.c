@@ -9,6 +9,7 @@
 #include "fat32.h"
 #include "printf.h"
 #include "string.h"
+#include "pwm_audio.h"
 
 extern void pipe_close(Pipe *pi, bool writable);
 extern isize pipe_read(Pipe *pi, u64 uva, u64 len, bool nonblock);
@@ -270,6 +271,59 @@ isize file_write(File *f, u64 uva, u64 len)
     if (f->type == FD_PIPE)
     {
         return pipe_write(f->pipe, uva, len);
+    }
+
+    if (f->type == FD_AUDIO)
+    {
+        if (!f->writable || !pwm_audio_ready())
+            return -1;
+
+        Proc *p = myproc();
+        char *kbuf = (char *)kalloc();
+        if (!kbuf)
+            return -1;
+
+        usize total = 0;
+        while (total < len)
+        {
+            usize chunk = len - total;
+            if (chunk > PGSIZE)
+                chunk = PGSIZE;
+
+            usize copied = 0;
+            while (copied < chunk)
+            {
+                u64 va = uva + total + copied;
+                u64 pa = walkaddr(p->pagetable, va);
+                if (!pa)
+                {
+                    kfree(kbuf);
+                    return total > 0 ? (isize)total : -1;
+                }
+
+                usize n = chunk - copied;
+                usize page_left = PGSIZE - (va & (PGSIZE - 1));
+                if (n > page_left)
+                    n = page_left;
+
+                memcpy(kbuf + copied, (void *)P2V(pa), n);
+                copied += n;
+            }
+
+            isize n = pwm_audio_write_bytes(kbuf, chunk);
+            if (n <= 0)
+            {
+                kfree(kbuf);
+                return total > 0 ? (isize)total : -1;
+            }
+
+            total += (usize)n;
+            if ((usize)n < chunk)
+                break;
+        }
+
+        kfree(kbuf);
+        return (isize)total;
     }
 
     if (f->type == FD_FAT32)

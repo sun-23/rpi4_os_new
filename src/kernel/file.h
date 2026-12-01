@@ -27,6 +27,7 @@ typedef enum
     FD_FB0,
     FD_MOUSE0,
     FD_KBD0,
+    FD_AUDIO,
 } FileType;
 
 typedef struct pipe Pipe;

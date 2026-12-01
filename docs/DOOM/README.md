@@ -15,8 +15,9 @@ The recommended order is:
 | 5 | [`05_doomgeneric_platform.md`](05_doomgeneric_platform.md) | Implemented |
 | 6 | [`06_wad_packaging.md`](06_wad_packaging.md) | Implemented |
 | 7 | [`07_bringup.md`](07_bringup.md) | Implemented and booted in QEMU |
+| 8 | [`08_sound.md`](08_sound.md) | Sound effects implemented (PWM audio); music pending |
 
-All seven steps are in the tree now:
+All porting steps are in the tree now:
 
 - `SYS_lseek` (407), `file_lseek()`, and user `lseek()`
 - raw HID key press/release events and `/dev/kbd0`
@@ -31,6 +32,8 @@ All seven steps are in the tree now:
 - `build/usr/DOOM.ELF` plus `DOOM1.WAD` packaged into `build/sd.img`
 - a compositor "Doom" panel button and a terminal `doom` command that asks the
   compositor to spawn the game with a fresh Wayland connection
+- a PWM audio driver (`/dev/audio`), a `tone` test command, and a Doom SFX
+  mixer (`i_rpi4sound.c`)
 
 The port has booted to the Doom title/menu in QEMU with the WAD loaded from
 FAT32. Keyboard input uses raw HID events directly, so key-up events and
@@ -43,13 +46,16 @@ third_party/doomgeneric/            vendored doomgeneric source
 ├── DOOM1.WAD                       local shareware WAD (ignored by git)
 └── doomgeneric/
     ├── Makefile.rpi4               no-FP build for this OS
-    └── doomgeneric_rpi4.c          platform layer and _start
+    ├── doomgeneric_rpi4.c          platform layer and _start
+    └── i_rpi4sound.c               Doom SFX mixer over /dev/audio
 
 src/usr/libc/                       minimal libc
 src/kernel/usbhid.c                 raw keyboard ring (/dev/kbd0)
 src/kernel/fat32.c                  FAT32 read path + multi-sector I/O
+src/kernel/pwm_audio.c              BCM2711 PWM1 audio + /dev/audio
+src/usr/tone.c                      audio smoke test (440 Hz tone)
 src/usr/compositor.c                Wayland server / window manager
-src/usr/sh.c                        shell `doom` command
+src/usr/sh.c                        shell `doom` and `tone` commands
 ```
 
 ## What doomgeneric expects
@@ -113,6 +119,21 @@ file descriptors); it sends `WL_REQ_SPAWN` to the compositor instead.
 - user heap allocator
 - `lseek`/`SEEK_SET|CUR|END`
 - raw HID key events with key-up
+- `/dev/audio`: fixed 44100 Hz S16 stereo PCM through PWM1/GPIO40/41
+
+## Sound
+
+Sound effects are implemented through the Pi 4 3.5 mm jack:
+
+- `src/kernel/pwm_audio.c` drives BCM2711 PWM1 at `0xFE20C800`, 125 MHz PWM
+  clock, range 2834, and a 64 KB kernel PCM ring buffer.
+- `/dev/audio` is a write-only device with fixed 44100 Hz S16 stereo format.
+- `tone` plays a two-second 440 Hz test tone.
+- `i_rpi4sound.c` mixes Doom DMX sound effects and writes them to
+  `/dev/audio`. Doom music is still disabled.
+
+QEMU does not implement the BCM2711 PWM block, so audio init is skipped there.
+Real audio must be tested on a Pi 4. See [`08_sound.md`](08_sound.md).
 
 ## I/O speedup for WAD loading
 
@@ -135,7 +156,7 @@ for the code, correctness details, and remaining tuning options.
 
 These are not blockers for the first running port:
 
-- sound (`FEATURE_SOUND` is off)
+- Doom music (MIDI/OPL); sound effects are implemented
 - mouse input (keyboard-only Doom works)
 - savegames and config writes (`remove`/`rename`/`mkdir` are still stubs)
 - networking
@@ -163,6 +184,8 @@ I_InitGraphics: Auto-scaling factor: 2
 
 There are no FP/SIMD traps, kernel panics, or "IWAD not found" errors. The
 shareware WAD is loaded through `fopen`/`fseek`/`fread`/`fclose` and the WAD
-lumps are read with `SYS_lseek`.
+lumps are read with `SYS_lseek`. QEMU reports
+`pwm_audio: PWM block is not present (QEMU?)` and Doom logs
+`rpi4sound: /dev/audio is not available`; both are expected on QEMU.
 
 See the individual step documents for exact code and verification details.

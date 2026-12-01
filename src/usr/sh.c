@@ -213,7 +213,7 @@ static void run_cmd(char *line)
     }
     if (strcmp(argv[0], "help") == 0)
     {
-        printf("Built-ins: help, echo, ps, mem, doom, exit | External: ls, cat <file> | Pipes: cmd1 | cmd2 | Bg: &\n");
+        printf("Built-ins: help, echo, ps, mem, doom, exit | External: ls, cat <file>, tone | Pipes: cmd1 | cmd2 | Bg: &\n");
         return;
     }
     if (strcmp(argv[0], "echo") == 0)

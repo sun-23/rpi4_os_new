@@ -18,7 +18,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#if defined(FEATURE_SOUND) && !defined(__DJGPP__)
+// The Raspberry Pi 4 port provides DG_sound_module without SDL. Define
+// DOOM_RPI4_SOUND so this file does not require SDL_mixer headers.
+#if defined(FEATURE_SOUND) && !defined(__DJGPP__) && !defined(DOOM_RPI4_SOUND)
 #include <SDL_mixer.h>
 #endif
 
@@ -394,9 +396,6 @@ boolean I_MusicIsPlaying(void)
 
 void I_BindSoundVariables(void)
 {
-    extern int use_libsamplerate;
-    extern float libsamplerate_scale;
-
     M_BindVariable("snd_musicdevice",   &snd_musicdevice);
     M_BindVariable("snd_sfxdevice",     &snd_sfxdevice);
     M_BindVariable("snd_sbport",        &snd_sbport);
@@ -408,9 +407,13 @@ void I_BindSoundVariables(void)
     M_BindVariable("snd_samplerate",    &snd_samplerate);
     M_BindVariable("snd_cachesize",     &snd_cachesize);
 
-#ifdef FEATURE_SOUND
-    M_BindVariable("use_libsamplerate",   &use_libsamplerate);
-    M_BindVariable("libsamplerate_scale", &libsamplerate_scale);
+#if defined(FEATURE_SOUND) && !defined(DOOM_RPI4_SOUND)
+    {
+        extern int use_libsamplerate;
+        extern float libsamplerate_scale;
+        M_BindVariable("use_libsamplerate",   &use_libsamplerate);
+        M_BindVariable("libsamplerate_scale", &libsamplerate_scale);
+    }
 #endif
 
     // Before SDL_mixer version 1.2.11, MIDI music caused the game

@@ -41,7 +41,7 @@ KERN_OBJS := $(patsubst $(KERN_DIR)/%.S,$(BUILD_DIR)/kernel/%.o,$(KERN_ASM)) \
 USR_SRCS := $(wildcard $(USR_DIR)/*.c)
 USR_BINS := $(patsubst $(USR_DIR)/%.c,$(BUILD_DIR)/usr/%,$(USR_SRCS))
 
-USR_PROGS := init sh ls cat fbdemo testmouse testcow testfat testusb testlibc compositor wl_term wl_paint
+USR_PROGS := init sh ls cat fbdemo testmouse testcow testfat testusb testlibc tone compositor wl_term wl_paint
 USR_ELFS  := $(addprefix $(BUILD_DIR)/usr/,$(addsuffix .elf,$(USR_PROGS)))
 
 # doomgeneric port (Steps 4-7)
@@ -101,7 +101,7 @@ $(DOOM_ELF): $(DOOM_SRCS) $(DOOM_DIR)/Makefile.rpi4 $(USR_DIR)/ulib.c $(USR_DIR)
              $(wildcard $(USR_DIR)/libc/include/*.h) $(USR_DIR)/wl_client.c \
              $(USR_DIR)/wl_client.h $(USR_DIR)/wl_proto.h $(USR_DIR)/user.ld
 	@mkdir -p $(dir $@)
-	$(MAKE) -C $(DOOM_DIR) -f Makefile.rpi4 CC="$(CC)" OUTPUT=$(abspath $@)
+	$(MAKE) -C $(DOOM_DIR) -f Makefile.rpi4 all CC="$(CC)" OUTPUT=$(abspath $@)
 
 # To delete and re-add the USB mouse in the QEMU monitor, 
 # give the QEMU USB mouse an explicit id= on the qemu-system-aarch64 

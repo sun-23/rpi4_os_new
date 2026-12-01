@@ -209,3 +209,10 @@ void DG_SetWindowTitle(const char *title)
     (void)title;
 }
 ```
+
+## 5.8 Sound
+
+Audio is separate from the platform layer. Doom's SFX module is
+`i_rpi4sound.c` and writes PCM to the kernel `/dev/audio` device. See
+[`08_sound.md`](08_sound.md) for the PWM hardware path, format, and
+limitations.

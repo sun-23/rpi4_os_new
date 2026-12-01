@@ -4,9 +4,12 @@
 #include <stddef.h>
 
 typedef unsigned char u8;
+typedef unsigned short u16;
 typedef unsigned int u32;
 typedef unsigned long long u64;
+typedef signed short i16;
 typedef long long i64;
+typedef i64 isize;
 // Matches the compiler's LP64 size_t (unsigned long) so the libc headers and
 // ulib.h can be included together without conflicting prototypes.
 typedef unsigned long usize;

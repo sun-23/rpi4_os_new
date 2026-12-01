@@ -19,6 +19,7 @@
 #include "usbhid.h"
 #include "xhci.h"
 #include "pcie.h"
+#include "pwm_audio.h"
 
 extern void trapret(void);
 
@@ -126,6 +127,10 @@ void kmain(void)
     /* Make sure kthread_create("init", init_boot_thread) is the first process
      created in kmain() so it gets procs[0] and pid == 1 */
     kthread_create("init", init_boot_thread);
+
+    // Bring up the PWM audio device after init gets procs[0]/pid 1. The
+    // driver creates its own "audio" kernel thread.
+    pwm_audio_init();
 
     // kthread_create("worker_a", worker_a);
     // kthread_create("worker_b", worker_b);

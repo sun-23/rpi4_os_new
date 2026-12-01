@@ -23,6 +23,7 @@ CFLAGS  += -Wall -Wextra -O2 -ffreestanding -nostdlib -nostartfiles \
            -mcpu=cortex-a72 -mgeneral-regs-only \
            -fno-pic -fno-pie -fno-stack-protector -g \
            -DDOOM_NO_FP -DNORMALUNIX -DLINUX -DSNDSERV -D_DEFAULT_SOURCE \
+           -DFEATURE_SOUND -DDOOM_RPI4_SOUND \
            -I. -I$(LIBC)/include -I$(USR) -MMD -MP
 
 LDFLAGS += -nostdlib -T $(USR)/user.ld
@@ -39,7 +40,7 @@ SRC_DOOM = \
     r_main.c r_plane.c r_segs.c r_sky.c r_things.c sha1.c sounds.c \
     statdump.c st_lib.c st_stuff.c s_sound.c tables.c v_video.c wi_stuff.c \
     w_checksum.c w_file.c w_main.c w_wad.c z_zone.c w_file_stdc.c i_input.c \
-    i_video.c doomgeneric.c doomgeneric_rpi4.c
+    i_video.c doomgeneric.c doomgeneric_rpi4.c i_rpi4sound.c
 
 SRC_RUNTIME = $(LIBC)/libc.c $(USR)/ulib.c $(USR)/wl_client.c
 
