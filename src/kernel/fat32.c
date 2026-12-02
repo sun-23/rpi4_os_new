@@ -198,6 +198,167 @@ static bool name_match(const u8 entry_name[11], const char target[11])
     return true;
 }
 
+static bool find_entry_in_dir_locked(u32 dir_clus, const char target[11],
+                                      FatDirEntry *out, u32 *lba_out,
+                                      u32 *idx_out)
+{
+    u8 sec[SECTOR_SIZE];
+    u32 clus = dir_clus;
+    while (clus >= 2 && clus < 0x0FFFFFF8U)
+    {
+        u32 lba = cluster_to_lba(clus);
+        for (u32 s = 0; s < fs.sectors_per_cluster; s++)
+        {
+            if (!emmc_read_blocks(lba + s, 1, sec))
+                return false;
+            FatDirEntry *ent = (FatDirEntry *)sec;
+            for (u32 i = 0; i < SECTOR_SIZE / sizeof(FatDirEntry); i++)
+            {
+                if (ent[i].name[0] == 0x00)
+                    return false;
+                if (ent[i].name[0] == 0xE5 || (ent[i].attr & 0x0F) == 0x0F)
+                    continue;
+                if (name_match(ent[i].name, target))
+                {
+                    if (out)
+                        *out = ent[i];
+                    if (lba_out)
+                        *lba_out = lba + s;
+                    if (idx_out)
+                        *idx_out = i;
+                    return true;
+                }
+            }
+        }
+        clus = next_cluster(clus);
+    }
+    return false;
+}
+
+static u32 resolve_dir_locked(const char *path)
+{
+    u32 clus = fs.root_cluster;
+    const char *p = path;
+
+    while (*p == '/')
+        p++;
+
+    while (*p)
+    {
+        char comp[13];
+        int n = 0;
+        while (*p && *p != '/' && n < 12)
+            comp[n++] = *p++;
+        comp[n] = '\0';
+        while (*p == '/')
+            p++;
+
+        if (n == 0 || strcmp(comp, ".") == 0)
+            continue;
+
+        if (strcmp(comp, "..") == 0)
+        {
+            if (clus == fs.root_cluster)
+                continue;
+            char dotdot[11];
+            for (int i = 0; i < 11; i++)
+                dotdot[i] = ' ';
+            dotdot[0] = '.';
+            dotdot[1] = '.';
+            FatDirEntry ent;
+            if (!find_entry_in_dir_locked(clus, dotdot, &ent, NULL, NULL))
+                return 0;
+            u32 parent = ((u32)ent.fst_clus_hi << 16) | ent.fst_clus_lo;
+            clus = (parent >= 2) ? parent : fs.root_cluster;
+            continue;
+        }
+
+        char target[11];
+        to_83_name(comp, target);
+        FatDirEntry ent;
+        if (!find_entry_in_dir_locked(clus, target, &ent, NULL, NULL))
+            return 0;
+        if ((ent.attr & 0x10) == 0)
+            return 0;
+        u32 next = ((u32)ent.fst_clus_hi << 16) | ent.fst_clus_lo;
+        if (next < 2)
+            return 0;
+        clus = next;
+    }
+    return clus;
+}
+
+static void split_parent_path(const char *path, char *parent, usize psz,
+                              char *leaf, usize lsz)
+{
+    int last = -1;
+    usize len = strlen(path);
+    for (usize i = 0; i < len; i++)
+        if (path[i] == '/')
+            last = (int)i;
+
+    if (last < 0)
+    {
+        parent[0] = '/';
+        parent[1] = '\0';
+        usize i = 0;
+        while (path[i] && i + 1 < lsz)
+        {
+            leaf[i] = path[i];
+            i++;
+        }
+        leaf[i] = '\0';
+        return;
+    }
+
+    if (last == 0)
+    {
+        parent[0] = '/';
+        parent[1] = '\0';
+    }
+    else
+    {
+        usize i = 0;
+        while ((int)i < last && i + 1 < psz)
+        {
+            parent[i] = path[i];
+            i++;
+        }
+        parent[i] = '\0';
+    }
+
+    usize j = 0;
+    const char *lp = path + last + 1;
+    while (*lp && j + 1 < lsz)
+        leaf[j++] = *lp++;
+    leaf[j] = '\0';
+}
+
+static bool lookup_path_locked(const char *path, FatDirEntry *out,
+                               u32 *lba_out, u32 *idx_out,
+                               u32 *parent_clus_out)
+{
+    if (!path || path[0] == '\0' || strcmp(path, "/") == 0)
+        return false;
+
+    char parent[64], leaf[32];
+    split_parent_path(path, parent, sizeof(parent), leaf, sizeof(leaf));
+    if (leaf[0] == '\0')
+        return false;
+
+    u32 parent_clus = resolve_dir_locked(parent);
+    if (parent_clus < 2)
+        return false;
+
+    char target[11];
+    to_83_name(leaf, target);
+    if (!find_entry_in_dir_locked(parent_clus, target, out, lba_out, idx_out))
+        return false;
+    if (parent_clus_out)
+        *parent_clus_out = parent_clus;
+    return true;
+}
+
 static bool fat32_init_locked(void)
 {
     u8 mbr[SECTOR_SIZE];
@@ -344,6 +505,11 @@ static bool fat32_create_locked(const char *path, bool truncate, FatFile *out)
 
     if (fat32_open_locked(path, out))
     {
+        if ((out->attr & 0x10) != 0)
+        {
+            out->valid = false;
+            return false;
+        }
         if (truncate && out->first_cluster >= 2)
         {
             free_cluster_chain(out->first_cluster);
@@ -356,12 +522,20 @@ static bool fat32_create_locked(const char *path, bool truncate, FatFile *out)
         return true;
     }
 
+    char parent[64], leaf[32];
+    split_parent_path(path, parent, sizeof(parent), leaf, sizeof(leaf));
+    if (leaf[0] == '\0')
+        return false;
+
+    u32 parent_clus = resolve_dir_locked(parent);
+    if (parent_clus < 2)
+        return false;
+
     char target[11];
-    to_83_name(path, target);
+    to_83_name(leaf, target);
 
     u8 sec[SECTOR_SIZE];
-    u32 clus = fs.root_cluster;
-
+    u32 clus = parent_clus;
     while (clus >= 2 && clus < 0x0FFFFFF8U)
     {
         u32 lba = cluster_to_lba(clus);
@@ -393,17 +567,12 @@ static bool fat32_create_locked(const char *path, bool truncate, FatFile *out)
                     out->attr = 0x20;
                     out->dir_sector = lba + s;
                     out->dir_offset = i * sizeof(FatDirEntry);
+                    fat32_flush_locked();
                     return true;
                 }
             }
         }
-        u32 nxt = next_cluster(clus);
-        if (nxt >= 0x0FFFFFF8U)
-        {
-            nxt = alloc_cluster(clus, true);
-            fat32_flush_locked();
-        }
-        clus = nxt;
+        clus = next_cluster(clus);
     }
     return false;
 }
@@ -584,44 +753,21 @@ static bool fat32_open_locked(const char *path, FatFile *out)
     if (!fs.mounted || !out)
         return false;
 
-    char target[11];
-    to_83_name(path, target);
+    FatDirEntry ent;
+    u32 lba = 0, idx = 0;
+    if (!lookup_path_locked(path, &ent, &lba, &idx, NULL))
+        return false;
 
-    u8 sec[SECTOR_SIZE];
-    u32 clus = fs.root_cluster;
-
-    while (clus >= 2 && clus < 0x0FFFFFF8U)
-    {
-        u32 lba = cluster_to_lba(clus);
-        for (u32 s = 0; s < fs.sectors_per_cluster; s++)
-        {
-            if (!emmc_read_blocks(lba + s, 1, sec))
-                return false;
-            FatDirEntry *ent = (FatDirEntry *)sec;
-            for (u32 i = 0; i < SECTOR_SIZE / sizeof(FatDirEntry); i++)
-            {
-                if (ent[i].name[0] == 0x00)
-                    return false;
-                if (ent[i].name[0] == 0xE5 || (ent[i].attr & 0x0F) == 0x0F)
-                    continue;
-                if (name_match(ent[i].name, target))
-                {
-                    out->valid = true;
-                    out->dirty = false;
-                    out->first_cluster = ((u32)ent[i].fst_clus_hi << 16) | ent[i].fst_clus_lo;
-                    out->cur_cluster = out->first_cluster;
-                    out->cur_clus_idx = 0;
-                    out->size = ent[i].file_size;
-                    out->attr = ent[i].attr;
-                    out->dir_sector = lba + s;
-                    out->dir_offset = i * sizeof(FatDirEntry);
-                    return true;
-                }
-            }
-        }
-        clus = next_cluster(clus);
-    }
-    return false;
+    out->valid = true;
+    out->dirty = false;
+    out->first_cluster = ((u32)ent.fst_clus_hi << 16) | ent.fst_clus_lo;
+    out->cur_cluster = out->first_cluster;
+    out->cur_clus_idx = 0;
+    out->size = ent.file_size;
+    out->attr = ent.attr;
+    out->dir_sector = lba;
+    out->dir_offset = idx * sizeof(FatDirEntry);
+    return true;
 }
 
 bool fat32_open(const char *path, FatFile *out)
@@ -763,13 +909,211 @@ isize fat32_read(FatFile *file, void *dst, u32 offset, u32 len)
     return n;
 }
 
-static int fat32_read_root_entries_locked(FatDirInfo *out, int max_entries)
+bool fat32_unlink(const char *path)
+{
+    acquire(&fat_lock);
+    if (!fs.mounted)
+    {
+        release(&fat_lock);
+        return false;
+    }
+
+    FatDirEntry ent;
+    u32 lba = 0, idx = 0;
+    if (!lookup_path_locked(path, &ent, &lba, &idx, NULL))
+    {
+        release(&fat_lock);
+        return false;
+    }
+
+    u32 first = ((u32)ent.fst_clus_hi << 16) | ent.fst_clus_lo;
+    if (first >= 2)
+        free_cluster_chain(first);
+
+    u8 sec[SECTOR_SIZE];
+    if (!emmc_read_blocks(lba, 1, sec))
+    {
+        release(&fat_lock);
+        return false;
+    }
+    FatDirEntry *slot = (FatDirEntry *)sec + idx;
+    slot->name[0] = 0xE5;
+    bool ok = emmc_write_blocks(lba, 1, sec);
+    fat32_flush_locked();
+    release(&fat_lock);
+    return ok;
+}
+
+bool fat32_dir_exists(const char *path)
+{
+    acquire(&fat_lock);
+    bool ok = false;
+    if (fs.mounted)
+    {
+        if (!path || !path[0] || strcmp(path, "/") == 0 || strcmp(path, ".") == 0)
+            ok = true;
+        else
+            ok = resolve_dir_locked(path) >= 2;
+    }
+    release(&fat_lock);
+    return ok;
+}
+
+bool fat32_mkdir(const char *path)
+{
+    acquire(&fat_lock);
+    if (!fs.mounted)
+    {
+        release(&fat_lock);
+        return false;
+    }
+
+    char parent_path[64], leaf[32];
+    split_parent_path(path, parent_path, sizeof(parent_path), leaf, sizeof(leaf));
+    if (leaf[0] == '\0')
+    {
+        release(&fat_lock);
+        return false;
+    }
+
+    u32 parent_clus = resolve_dir_locked(parent_path);
+    if (parent_clus < 2)
+    {
+        release(&fat_lock);
+        return false;
+    }
+
+    char target[11];
+    to_83_name(leaf, target);
+
+    // Refuse if the name already exists.
+    FatDirEntry existing;
+    if (find_entry_in_dir_locked(parent_clus, target, &existing, NULL, NULL))
+    {
+        release(&fat_lock);
+        return false;
+    }
+
+    // Find a free slot in the parent directory.
+    u8 sec[SECTOR_SIZE];
+    u32 free_lba = 0, free_idx = 0;
+    bool have_free = false;
+    u32 clus = parent_clus;
+    while (clus >= 2 && clus < 0x0FFFFFF8U && !have_free)
+    {
+        u32 lba = cluster_to_lba(clus);
+        for (u32 s = 0; s < fs.sectors_per_cluster; s++)
+        {
+            if (!emmc_read_blocks(lba + s, 1, sec))
+                goto fail;
+            FatDirEntry *ent = (FatDirEntry *)sec;
+            for (u32 i = 0; i < SECTOR_SIZE / sizeof(FatDirEntry); i++)
+            {
+                if (ent[i].name[0] == 0x00 || ent[i].name[0] == 0xE5)
+                {
+                    free_lba = lba + s;
+                    free_idx = i;
+                    have_free = true;
+                    break;
+                }
+            }
+            if (have_free)
+                break;
+        }
+        clus = next_cluster(clus);
+    }
+    if (!have_free)
+        goto fail;
+
+    u32 dir_clus = alloc_cluster(0, true);
+    if (dir_clus < 2)
+        goto fail;
+
+    // Write "." and ".." entries.
+    {
+        u8 dsec[SECTOR_SIZE];
+        FatDirEntry dot, dotdot;
+        u8 *dp = (u8 *)&dot;
+        u8 *dd = (u8 *)&dotdot;
+        for (usize b = 0; b < sizeof(FatDirEntry); b++)
+        {
+            dp[b] = 0;
+            dd[b] = 0;
+        }
+        for (int k = 0; k < 11; k++)
+        {
+            dot.name[k] = ' ';
+            dotdot.name[k] = ' ';
+        }
+        dot.name[0] = '.';
+        dotdot.name[0] = '.';
+        dotdot.name[1] = '.';
+        dot.attr = 0x10;
+        dotdot.attr = 0x10;
+        dot.fst_clus_hi = (u16)(dir_clus >> 16);
+        dot.fst_clus_lo = (u16)(dir_clus & 0xFFFF);
+        u32 parent_link = (parent_clus == fs.root_cluster) ? 0 : parent_clus;
+        dotdot.fst_clus_hi = (u16)(parent_link >> 16);
+        dotdot.fst_clus_lo = (u16)(parent_link & 0xFFFF);
+
+        for (u32 s = 0; s < fs.sectors_per_cluster; s++)
+        {
+            for (int k = 0; k < SECTOR_SIZE; k++)
+                dsec[k] = 0;
+            if (s == 0)
+            {
+                for (usize b = 0; b < sizeof(FatDirEntry); b++)
+                    dsec[b] = dp[b];
+                for (usize b = 0; b < sizeof(FatDirEntry); b++)
+                    dsec[sizeof(FatDirEntry) + b] = dd[b];
+            }
+            if (!emmc_write_blocks(cluster_to_lba(dir_clus) + s, 1, dsec))
+                goto fail;
+        }
+    }
+
+    if (!emmc_read_blocks(free_lba, 1, sec))
+        goto fail;
+    {
+        FatDirEntry *ent = (FatDirEntry *)sec + free_idx;
+        u8 *raw = (u8 *)ent;
+        for (usize b = 0; b < sizeof(FatDirEntry); b++)
+            raw[b] = 0;
+        for (int k = 0; k < 11; k++)
+            ent->name[k] = (u8)target[k];
+        ent->attr = 0x10;
+        ent->fst_clus_hi = (u16)(dir_clus >> 16);
+        ent->fst_clus_lo = (u16)(dir_clus & 0xFFFF);
+        ent->file_size = 0;
+    }
+    if (!emmc_write_blocks(free_lba, 1, sec))
+        goto fail;
+
+    fat32_flush_locked();
+    release(&fat_lock);
+    return true;
+
+fail:
+    fat32_flush_locked();
+    release(&fat_lock);
+    return false;
+}
+
+static int fat32_read_dir_entries_locked(const char *path, FatDirInfo *out,
+                                          int max_entries)
 {
     if (!fs.mounted || !out || max_entries <= 0)
         return -1;
 
-    u8 sec[SECTOR_SIZE];
     u32 clus = fs.root_cluster;
+    if (path && path[0] && strcmp(path, "/") != 0)
+    {
+        clus = resolve_dir_locked(path);
+        if (clus < 2)
+            return -1;
+    }
+
+    u8 sec[SECTOR_SIZE];
     int count = 0;
 
     while (clus >= 2 && clus < 0x0FFFFFF8U && count < max_entries)
@@ -785,6 +1129,10 @@ static int fat32_read_root_entries_locked(FatDirInfo *out, int max_entries)
                 if (ent[i].name[0] == 0x00)
                     return count;
                 if (ent[i].name[0] == 0xE5 || (ent[i].attr & 0x0F) == 0x0F)
+                    continue;
+                if (ent[i].name[0] == '.' && (ent[i].name[1] == ' ' || ent[i].name[1] == '.'))
+                    continue;
+                if ((ent[i].attr & 0x08) != 0) // volume label
                     continue;
 
                 int pos = 0;
@@ -807,10 +1155,15 @@ static int fat32_read_root_entries_locked(FatDirInfo *out, int max_entries)
     return count;
 }
 
-int fat32_read_root_entries(FatDirInfo *out, int max_entries)
+int fat32_read_dir_entries(const char *path, FatDirInfo *out, int max_entries)
 {
     acquire(&fat_lock);
-    int n = fat32_read_root_entries_locked(out, max_entries);
+    int n = fat32_read_dir_entries_locked(path, out, max_entries);
     release(&fat_lock);
     return n;
+}
+
+int fat32_read_root_entries(FatDirInfo *out, int max_entries)
+{
+    return fat32_read_dir_entries("/", out, max_entries);
 }

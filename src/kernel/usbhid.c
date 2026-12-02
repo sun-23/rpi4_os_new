@@ -226,9 +226,19 @@ void usbhid_handle_report(UsbHidDevice *dev, const u8 *data, u32 len)
 
             key_push_locked(key, 1, mod);
 
+            // Caps Lock is a toggle key (usage 0x39), not a modifier bit.
+            if (key == 0x39)
+                dev->caps_lock = !dev->caps_lock;
+
             if (key < 64)
             {
-                char ch = shift ? hid_shifted[key] : hid_unshifted[key];
+                bool upper = shift;
+                // Caps Lock affects letters only; Shift still controls
+                // punctuation and digits.
+                if (key >= 0x04 && key <= 0x1D)
+                    upper = shift ^ dev->caps_lock;
+
+                char ch = upper ? hid_shifted[key] : hid_unshifted[key];
                 if (ctrl && ch >= 'a' && ch <= 'z')
                     ch = (char)(ch - 'a' + 1);
                 if (ch)

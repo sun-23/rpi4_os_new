@@ -41,7 +41,8 @@ typedef struct file
     Pipe *pipe;  // FD_PIPE
     FatFile fat; // FD_FAT32
     u32 off;     // Current byte offset in FD_FAT32
-    bool is_dir; // Root directory flag for `ls`
+    bool is_dir; // Directory handle for `ls`
+    char path[64]; // Directory path for getdents64
     bool nonblock; // O_NONBLOCK flag
 } File;
 

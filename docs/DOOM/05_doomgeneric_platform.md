@@ -136,6 +136,11 @@ Mapping:
 Doomgeneric's `i_input.c` tracks `KEY_RSHIFT` press/release itself, so the
 platform returns lowercase letters and unshifted punctuation.
 
+The terminal/console ASCII path in `usbhid.c` also handles Caps Lock: usage
+`0x39` toggles a per-keyboard `caps_lock` state, letters use
+`shift XOR caps_lock`, and punctuation/digits use Shift only. Shift+letter
+still works normally, and pressing Caps Lock again returns to lowercase.
+
 ```c
 int DG_GetKey(int *pressed, unsigned char *key)
 {

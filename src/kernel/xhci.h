@@ -19,6 +19,7 @@ typedef struct
     u8 port_id;
     u8 speed;
     u8 protocol; // 1 = HID Boot Keyboard, 2 = HID Boot Mouse
+    bool caps_lock;
     u8 iface_num;
     u8 intr_ep_num; // DCI (e.g., 3 for EP1 IN)
     u16 intr_mps;

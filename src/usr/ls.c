@@ -3,10 +3,10 @@
 
 void _start(void)
 {
-    int fd = open("/", O_RDONLY);
+    int fd = open(".", O_RDONLY);
     if (fd < 0)
     {
-        printf("ls: cannot open /\n");
+        printf("ls: cannot open .\n");
         exit(1);
     }
     DirEntry ents[32];

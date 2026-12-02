@@ -45,6 +45,7 @@ File *file_alloc(void)
             ftable.file[i].pipe = NULL;
             ftable.file[i].off = 0;
             ftable.file[i].is_dir = false;
+            ftable.file[i].path[0] = '\0';
             ftable.file[i].nonblock = false;
             release(&ftable.lock);
             return &ftable.file[i];

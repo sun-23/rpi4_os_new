@@ -100,6 +100,8 @@ Keyboard-only Doom should support:
 - Escape: menu
 - Enter: menu select
 - F1-F12: Doom menu/function keys
+- Caps Lock: toggles uppercase in the terminal ASCII path; Shift still
+  controls punctuation/digits
 
 Doom maps keys through `m_controls.c`; the platform's `DG_GetKey()` returns
 Doom keycodes directly (Step 5). If a key does nothing, log the HID usage and

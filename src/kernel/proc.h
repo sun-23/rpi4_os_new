@@ -53,6 +53,7 @@ typedef struct proc
     Trapframe *tf;         // Trapframe at top of kstack (kstack + PGSIZE - sizeof(Trapframe))
     Context context;       // swtch() here to run process
     char name[16];
+    char cwd[64];
 } Proc;
 
 extern Proc procs[NPROC];

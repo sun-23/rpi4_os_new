@@ -25,6 +25,11 @@
 #define SYS_fb_flush 405
 #define SYS_yield 406
 #define SYS_lseek 407
+#define SYS_mkdir 408
+#define SYS_unlink 409
+#define SYS_procinfo 410
+#define SYS_chdir 411
+#define SYS_getcwd 412
 
 typedef struct
 {

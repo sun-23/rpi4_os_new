@@ -1272,13 +1272,6 @@ int stat(const char *path, struct stat *st)
     return -1;
 }
 
-int mkdir(const char *path, unsigned int mode)
-{
-    (void)path;
-    (void)mode;
-    return 0;
-}
-
 time_t time(time_t *tloc)
 {
     SysInfo si;

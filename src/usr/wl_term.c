@@ -182,6 +182,30 @@ void _start(void)
                     ch = '\n';
                 write(to_sh[1], &ch, 1);
             }
+            else if (ev.opcode == WL_EVT_RAWKEY && ev.b)
+            {
+                // Translate arrow/editing keys to ANSI sequences for sh's
+                // line editor. Only key presses are forwarded.
+                const char *seq = 0;
+                switch ((u8)ev.a)
+                {
+                case 0x50: seq = "\x1b[D"; break; // Left
+                case 0x4F: seq = "\x1b[C"; break; // Right
+                case 0x4A: seq = "\x1b[H"; break; // Home
+                case 0x4D: seq = "\x1b[F"; break; // End
+                case 0x4C: seq = "\x1b[3~"; break; // Delete
+                case 0x52: seq = "\x1b[A"; break; // Up
+                case 0x51: seq = "\x1b[B"; break; // Down
+                default: break;
+                }
+                if (seq)
+                {
+                    int n = 0;
+                    while (seq[n])
+                        n++;
+                    write(to_sh[1], seq, (usize)n);
+                }
+            }
             else if (ev.opcode == WL_EVT_CLOSE)
             {
                 close(to_sh[1]);

@@ -83,6 +83,8 @@ static Proc *allocproc(void)
             p->chan = NULL;
             p->parent = NULL;
             p->sz = 0;
+            p->cwd[0] = '/';
+            p->cwd[1] = '\0';
             p->pagetable = NULL;
             for (int fd = 0; fd < NOFILE; fd++)
                 p->ofile[fd] = NULL;
@@ -351,6 +353,8 @@ int kfork(void)
     np->tf->regs[0] = 0; // Child sees fork() return 0
     np->context.x30 = (u64)child_forkret;
     copy_name(np->name, p->name, sizeof(np->name));
+    for (int ci = 0; ci < (int)sizeof(np->cwd); ci++)
+        np->cwd[ci] = p->cwd[ci];
 
     int pid = np->pid;
     release(&np->lock);

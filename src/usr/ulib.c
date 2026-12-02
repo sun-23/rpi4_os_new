@@ -72,6 +72,11 @@ i64 write(int fd, const void *buf, usize len) { return syscall3(64, (u64)fd, (u6
 int open(const char *path, int flags) { return (int)syscall3(56, (u64)-100, (u64)path, (u64)flags); }
 int close(int fd) { return (int)syscall3(57, (u64)fd, 0, 0); }
 int pipe(int fds[2]) { return (int)syscall3(59, (u64)fds, 0, 0); }
+int mkdir(const char *path, unsigned int mode) { return (int)syscall3(408, (u64)path, (u64)mode, 0); }
+int unlink(const char *path) { return (int)syscall3(409, (u64)path, 0, 0); }
+int procinfo(ProcStat *out, int max) { return (int)syscall3(410, (u64)out, (u64)max, 0); }
+int chdir(const char *path) { return (int)syscall3(411, (u64)path, 0, 0); }
+int getcwd(char *buf, int size) { return (int)syscall3(412, (u64)buf, (u64)size, 0); }
 int pipe2(int fds[2], int flags) {return (int)syscall3(59, (u64)fds, flags, 0); }
 int dup2(int oldfd, int newfd) { return (int)syscall3(24, (u64)oldfd, (u64)newfd, 0); }
 int fork(void) { return (int)syscall3(220, 0, 0, 0); }

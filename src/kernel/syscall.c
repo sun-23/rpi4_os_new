@@ -11,7 +11,9 @@
 #include "fb.h"
 #include "shm.h"
 #include "audio.h"
+#include "string.h"
 #include "pwm_audio.h"
+#include "fat32.h"
 
 #define USER_MMAP_BASE 0x40000000ULL
 
@@ -278,6 +280,179 @@ static bool path_is_console(const char *p)
     return true;
 }
 
+static void user_path(Proc *p, const char *in, char *out, usize outsz);
+
+typedef struct
+{
+    int pid;
+    int state;
+    u64 mem;
+    char name[16];
+} ProcStatKernel;
+
+static i64 sys_mkdir(Trapframe *tf)
+{
+    Proc *p = myproc();
+    char path[64], resolved[64];
+    if (copyin_str(p->pagetable, path, tf->regs[0], sizeof(path)) < 0)
+        return -1;
+    user_path(p, path, resolved, sizeof(resolved));
+    return fat32_mkdir(resolved) ? 0 : -1;
+}
+
+static i64 sys_unlink(Trapframe *tf)
+{
+    Proc *p = myproc();
+    char path[64], resolved[64];
+    if (copyin_str(p->pagetable, path, tf->regs[0], sizeof(path)) < 0)
+        return -1;
+    user_path(p, path, resolved, sizeof(resolved));
+    return fat32_unlink(resolved) ? 0 : -1;
+}
+
+static i64 sys_procinfo(Trapframe *tf)
+{
+    Proc *p = myproc();
+    u64 uva = tf->regs[0];
+    int max = (int)tf->regs[1];
+    if (max < 0)
+        max = 0;
+    if (max > 16)
+        max = 16;
+
+    ProcStatKernel tmp[16];
+    int n = 0;
+    for (int i = 0; i < NPROC && n < max; i++)
+    {
+        Proc *q = &procs[i];
+        acquire(&q->lock);
+        if (q->state != UNUSED)
+        {
+            tmp[n].pid = q->pid;
+            tmp[n].state = (int)q->state;
+            tmp[n].mem = q->sz;
+            for (int k = 0; k < 16; k++)
+                tmp[n].name[k] = q->name[k];
+            n++;
+        }
+        release(&q->lock);
+    }
+
+    if (n > 0 && copyout_bytes(p->pagetable, uva, tmp,
+                               (usize)n * sizeof(ProcStatKernel)) < 0)
+        return -1;
+    return n;
+}
+
+static void copy_str_buf(char *dst, const char *src, usize dstsz)
+{
+    usize i = 0;
+    while (src[i] && i + 1 < dstsz)
+    {
+        dst[i] = src[i];
+        i++;
+    }
+    dst[i] = '\0';
+}
+
+static void normalize_path(const char *in, char *out, usize outsz)
+{
+    char tmp[128];
+    usize tl = 0;
+    const char *p = in;
+
+    while (*p)
+    {
+        while (*p == '/')
+            p++;
+        if (!*p)
+            break;
+
+        char comp[32];
+        int cn = 0;
+        while (*p && *p != '/' && cn < 31)
+            comp[cn++] = *p++;
+        comp[cn] = '\0';
+
+        if (strcmp(comp, ".") == 0)
+            continue;
+        if (strcmp(comp, "..") == 0)
+        {
+            while (tl > 0 && tmp[tl - 1] != '/')
+                tl--;
+            if (tl > 0)
+                tl--;
+            continue;
+        }
+
+        if (tl + (usize)cn + 2 >= sizeof(tmp))
+            break;
+        tmp[tl++] = '/';
+        for (int i = 0; i < cn; i++)
+            tmp[tl++] = comp[i];
+    }
+
+    if (tl == 0)
+    {
+        copy_str_buf(out, "/", outsz);
+        return;
+    }
+
+    usize n = tl < outsz - 1 ? tl : outsz - 1;
+    for (usize i = 0; i < n; i++)
+        out[i] = tmp[i];
+    out[n] = '\0';
+}
+
+static void user_path(Proc *p, const char *in, char *out, usize outsz)
+{
+    char joined[128];
+    if (in[0] == '/')
+    {
+        copy_str_buf(joined, in, sizeof(joined));
+    }
+    else
+    {
+        copy_str_buf(joined, p->cwd, sizeof(joined));
+        usize l = strlen(joined);
+        if (l == 0 || joined[l - 1] != '/')
+        {
+            if (l + 1 < sizeof(joined))
+            {
+                joined[l++] = '/';
+                joined[l] = '\0';
+            }
+        }
+        copy_str_buf(joined + l, in, sizeof(joined) - l);
+    }
+    normalize_path(joined, out, outsz);
+}
+
+static i64 sys_chdir(Trapframe *tf)
+{
+    Proc *p = myproc();
+    char path[64], resolved[64];
+    if (copyin_str(p->pagetable, path, tf->regs[0], sizeof(path)) < 0)
+        return -1;
+    user_path(p, path, resolved, sizeof(resolved));
+    bool ok = fat32_dir_exists(resolved);
+    if (!ok)
+        return -1;
+    copy_str_buf(p->cwd, resolved, sizeof(p->cwd));
+    return 0;
+}
+
+static i64 sys_getcwd(Trapframe *tf)
+{
+    Proc *p = myproc();
+    u64 uva = tf->regs[0];
+    int size = (int)tf->regs[1];
+    usize len = strlen(p->cwd) + 1;
+    if (size <= 0 || (usize)size < len)
+        return -1;
+    return copyout_bytes(p->pagetable, uva, p->cwd, len);
+}
+
 static i64 sys_openat(Trapframe *tf)
 {
     u64 path_uva = tf->regs[1];
@@ -286,6 +461,9 @@ static i64 sys_openat(Trapframe *tf)
 
     if (copyin_str(p->pagetable, path, path_uva, sizeof(path)) < 0)
         return -1;
+
+    char rpath[64];
+    user_path(p, path, rpath, sizeof(rpath));
 
     File *f = file_alloc();
     if (!f)
@@ -338,11 +516,19 @@ static i64 sys_openat(Trapframe *tf)
         f->writable = true;
         f->nonblock = (flags & O_NONBLOCK) != 0;
     }
-    else if ((path[0] == '/' || path[0] == '.') && path[1] == '\0')
+    else if (strcmp(rpath, "/") == 0 || fat32_dir_exists(rpath))
     {
+        int flags = (int)tf->regs[2];
+        if (flags & O_CREAT)
+        {
+            file_close(f);
+            return -1; // O_CREAT on an existing directory
+        }
         f->type = FD_FAT32;
         f->readable = true;
+        f->writable = false;
         f->is_dir = true;
+        copy_str_buf(f->path, rpath, sizeof(f->path));
     }
     else 
     {
@@ -350,7 +536,7 @@ static i64 sys_openat(Trapframe *tf)
         bool want_write = (flags & (O_WRONLY | O_RDWR)) != 0;
         if (flags & O_CREAT)
         {
-            if (!fat32_create(path, (flags & O_TRUNC) != 0, &f->fat))
+            if (!fat32_create(rpath, (flags & O_TRUNC) != 0, &f->fat))
             {
                 file_close(f);
                 return -1;
@@ -358,19 +544,30 @@ static i64 sys_openat(Trapframe *tf)
         }
         else
         {
-            if (!fat32_open(path, &f->fat))
+            if (!fat32_open(rpath, &f->fat))
             {
                 file_close(f);
                 return -1;
             }
-            if (want_write && (flags & O_TRUNC) && f->fat.first_cluster >= 2)
+            if ((f->fat.attr & 0x10) != 0)
             {
-                fat32_create(path, true, &f->fat);
+                f->type = FD_FAT32;
+                f->readable = true;
+                f->writable = false;
+                f->is_dir = true;
+                copy_str_buf(f->path, rpath, sizeof(f->path));
+            }
+            else if (want_write && (flags & O_TRUNC) && f->fat.first_cluster >= 2)
+            {
+                fat32_create(rpath, true, &f->fat);
             }
         }
-        f->type = FD_FAT32;
-        f->readable = (flags & O_WRONLY) == 0;
-        f->writable = want_write;
+        if (!f->is_dir)
+        {
+            f->type = FD_FAT32;
+            f->readable = (flags & O_WRONLY) == 0;
+            f->writable = want_write;
+        }
     }
     // else
     // {
@@ -419,7 +616,8 @@ static i64 sys_getdents64(Trapframe *tf)
     if (max > 32)
         max = 32;
     FatDirInfo entries[32];
-    int n = fat32_read_root_entries(entries, max);
+    const char *dpath = p->ofile[fd]->path[0] ? p->ofile[fd]->path : "/";
+    int n = fat32_read_dir_entries(dpath, entries, max);
     if (n < 0)
         return -1;
 
@@ -600,6 +798,21 @@ void handle_sync_c(Trapframe *tf)
             break;
         case SYS_lseek:
             ret = sys_lseek(tf);
+            break;
+        case SYS_mkdir:
+            ret = sys_mkdir(tf);
+            break;
+        case SYS_unlink:
+            ret = sys_unlink(tf);
+            break;
+        case SYS_procinfo:
+            ret = sys_procinfo(tf);
+            break;
+        case SYS_chdir:
+            ret = sys_chdir(tf);
+            break;
+        case SYS_getcwd:
+            ret = sys_getcwd(tf);
             break;
         case SYS_exit:
             kthread_exit((int)tf->regs[0]);

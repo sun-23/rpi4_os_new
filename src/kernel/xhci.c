@@ -700,6 +700,7 @@ static void xhci_setup_hid_device(u8 port_idx, u8 speed)
     dev->port_id = port_idx + 1;
     dev->speed = speed;
     dev->protocol = 0;
+    dev->caps_lock = false;
     dev->iface_num = 0;
     dev->audio_iface = 0;
     dev->audio_alt = 0;

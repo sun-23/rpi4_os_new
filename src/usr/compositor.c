@@ -930,8 +930,7 @@ void _start(void)
         // ignore them and keep using the ASCII stream below.
         KeyEvent raw;
         while (rkfd >= 0 && read(rkfd, &raw, sizeof(raw)) == (i64)sizeof(raw))
-        {
-            if (z_count > 0)
+        {            if (z_count > 0)
                 send_event(z_order[z_count - 1], WL_EVT_RAWKEY,
                            (int)raw.usage, (int)raw.pressed,
                            (int)raw.modifiers, 0);

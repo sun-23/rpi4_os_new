@@ -297,12 +297,16 @@ struct pipe {
 
 
 
+### Special Characters and Caps Lock
+
+`wl_font.h` renders `$ % & * + # @ !` and other punctuation. `usbhid.c` emits Shift-mapped ASCII for those characters, and Caps Lock is tracked as a toggle key (HID usage `0x39`), so letters use `Shift XOR Caps Lock` while digits/punctuation use Shift only.
+
 ### Process Supervision (`src/usr/init.c`) & Shell Execution (`src/usr/sh.c`)
 
 1. **Supervisor Loop (`init.elf`):** PID 1 forks a child to `exec("/SH.ELF")`, waits for it via `wait(&status)`, and automatically respawns `/SH.ELF` if the user runs `exit`.
 
 
-2. **Line Editing (`readline`):** Reads characters from `fd 0`, echoes printable characters to `fd 1`, and handles Backspace/DEL (`0x7F` / `0x08`) with `"\b \b"`.
+2. **Line Editing (`readline`):** Reads characters from `fd 0`, echoes printable characters to `fd 1`, and handles Backspace/DEL (`0x7F` / `0x08`). Left/Right/Home/End/Delete are received from the terminal as ANSI sequences (`ESC [ D/C/H/F/3~`), so the cursor can move inside the line and insert/delete characters instead of only editing at the end. `wl_term` translates focused raw HID arrow keys (`WL_EVT_RAWKEY`) into those sequences.
 
 
 3. **Pipelines (`left | right`):** Splits on `|`, creates a kernel pipe via `pipe(pfd)`, forks a left child with `dup2(pfd[1], 1)` (`stdout` $\rightarrow$ pipe write end) and a right child with `dup2(pfd[0], 0)` (`stdin` $\rightarrow$ pipe read end), closes both pipe descriptors in the parent shell, and waits for both children.
@@ -311,7 +315,11 @@ struct pipe {
 4. **Input Redirection (`cmd < file`) & Background Jobs (`cmd &`):** Parses `< infile` in the child before `exec()` by opening `infile` and calling `dup2(fd, 0)`, and skips `wait()` in the shell when a trailing `&` is present (printing `[bg pid %d]`).
 
 
-5. **Built-ins & External Binaries:** Handles `help`, `echo`, `ps`/`mem` (via `SYS_sysinfo`), and `exit` in-process, while resolving external commands (`ls`, `cat`) to uppercase 8.3 paths (`/LS.ELF`, `/CAT.ELF`) on FAT32.
+5. **Built-ins & External Binaries:** Handles `help`, `echo`, `pwd`, `cd`, `mkdir`, `rm`, `cp`, `ps`, `top`, `mem`, `doom`, and `exit` in-process, while resolving external commands (`ls`, `cat`, `tone`) to uppercase 8.3 paths (`/LS.ELF`, `/CAT.ELF`, `/TONE.ELF`) on FAT32. `ps`/`top` use `SYS_procinfo` (PID, state, memory, name).
+
+6. **Directories and Path Traversal:** `fat32.c` resolves multi-component paths by walking directory clusters (`resolve_dir_locked`), supports `.`/`..`, and creates/opens files and directories in any existing directory. Each `Proc` has a `cwd[64]`; `SYS_chdir`/`SYS_getcwd` maintain it, and `open` resolves relative paths against it. `ls` opens `.` and `SYS_getdents64` enumerates the directory represented by the file handle (`File.path`). Verified with nested `foo/bar`, `cd foo/bar`, relative `cp`, and `cd /`.
+
+External command lookup now tries the cwd first and then falls back to the system binary directory (`/`). For example, `cp tone.elf /foo/t2.elf`, then `cd foo`, then `t2.elf` executes `/foo/t2.elf`; running `ls` or `tone` from `/foo` still finds `/LS.ELF` and `/TONE.ELF`. Commands containing a slash are resolved relative to the cwd, and `cmd` without an extension gets `.ELF` appended.
 
 
 

@@ -94,6 +94,14 @@ typedef struct
     u8 modifiers;
 } KeyEvent;
 
+typedef struct
+{
+    int pid;
+    int state;
+    u64 mem;
+    char name[16];
+} ProcStat;
+
 int fb_info(FbInfo *info);
 void *mmap(void *addr, usize length, int prot, int flags, int fd, u64 offset);
 int fb_flush(int x, int y, int w, int h);
@@ -105,6 +113,11 @@ i64 write(int fd, const void *buf, usize len);
 int open(const char *path, int flags);
 int close(int fd);
 int pipe(int fds[2]);
+int mkdir(const char *path, unsigned int mode);
+int unlink(const char *path);
+int procinfo(ProcStat *out, int max);
+int chdir(const char *path);
+int getcwd(char *buf, int size);
 int pipe2(int fds[2], int flags);
 int dup2(int oldfd, int newfd);
 int fork(void);
