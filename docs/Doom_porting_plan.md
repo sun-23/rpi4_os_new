@@ -190,12 +190,19 @@ directly in its FAT32 layer. See
 [`07_bringup.md#76-performance-tuning`](DOOM/07_bringup.md#76-performance-tuning)
 for code and verification details.
 
-## 11. PWM audio and Doom sound effects (implemented)
+## 11. Audio output and Doom sound effects (implemented)
 
-`src/kernel/pwm_audio.c` drives the Pi 4 3.5 mm jack through **PWM1** at
-`0xFE20C800` (not the first PWM block). It uses GPIO40/41 in ALT0, a 125 MHz
-PWM clock (PLLD / 6), range 2834, and a 64 KB PCM ring buffer. The user-facing
-device is `/dev/audio` with a fixed 44100 Hz S16_LE stereo format.
+`/dev/audio` has a fixed 48000 Hz S16_LE stereo format and a generic
+dispatcher (`src/kernel/audio.c`) with two backends:
+
+- **USB Audio Class 1.0** (preferred): `src/kernel/xhci.c` enumerates a UAC1
+  streaming interface, sets alternate setting 1, configures an isochronous
+  OUT endpoint, and streams 192-byte packets at a 1 ms interval.
+  `src/kernel/usb_audio.c` provides the 64 KB PCM ring and refills packets
+  from the xHCI completion handler.
+- **PWM headphone jack fallback**: `src/kernel/pwm_audio.c` drives PWM1 at
+  `0xFE20C800` with a 125 MHz clock (PLLD / 6), range 2604, and a 64 KB ring
+  fed by an `audio` kernel thread.
 
 `third_party/doomgeneric/doomgeneric/i_rpi4sound.c` implements
 `DG_sound_module`: it mixes up to 16 DMX sound effects with integer fixed-point
@@ -203,11 +210,11 @@ resampling and writes PCM to `/dev/audio`. Doom is built with
 `-DFEATURE_SOUND -DDOOM_RPI4_SOUND`, and `i_sound.c` no longer requires SDL
 headers or the SDL-only samplerate variables.
 
-QEMU does not implement the BCM2711 PWM block, so the kernel probes it with a
-recoverable synchronous fault and disables audio on QEMU instead of panicking.
+`make run-usb-audio` adds QEMU's `usb-audio` device for testing. QEMU does not
+implement the BCM2711 PWM block; `pcie_is_qemu()` detects QEMU's `qemu-xhci`
+and disables PWM there, while a real Pi 4B VL805 keeps the PWM fallback.
 `tone` is the standalone `/dev/audio` test program. Doom music (MIDI/OPL)
-remains unimplemented. See
-[`08_sound.md`](DOOM/08_sound.md).
+remains unimplemented. See [`08_sound.md`](DOOM/08_sound.md).
 
 ## Completed order
 
@@ -218,7 +225,7 @@ remains unimplemented. See
 5. Wrote `doomgeneric_rpi4.c` and the `_start` loop.
 6. Added a `make doom` target and `DOOM.ELF` + `DOOM1.WAD` packaging.
 7. Booted to the Doom menu in QEMU, then tuned FAT32 reads and launch.
-8. Added PWM audio (`/dev/audio`, `tone`) and Doom SFX mixing.
+8. Added USB Audio Class 1.0 output, PWM fallback (`/dev/audio`, `tone`), and Doom SFX mixing.
 
 The original two hard blockers were the **libc/stdio layer** and **raw
 keyboard events with key-up**. Both are now implemented. Remaining work is

@@ -33,9 +33,8 @@ void DG_Init(void)
                            DOOMGENERIC_RESY, "DOOM"))
         exit(1);
 
-    kbd_fd = open("/dev/kbd0", O_RDONLY | O_NONBLOCK);
-    if (kbd_fd < 0)
-        exit(1);
+    keyq_r = 0;
+    keyq_w = 0;
 }
 ```
 
@@ -74,8 +73,10 @@ void DG_DrawFrame(void)
 ```
 
 Draining `wl_poll_event()` in the frame path keeps the compositor-to-client
-pipe from filling and handles the window close button. The keyboard is read
-directly from `/dev/kbd0`, so key events are not consumed from this pipe.
+pipe from filling, handles the window close button, and receives raw key
+press/release events (`WL_EVT_RAWKEY`) from the compositor. The compositor
+sends these only to the focused window, so typing in the terminal no longer
+controls Doom when Doom is not focused.
 
 ## 5.3 Time and sleep
 
@@ -102,12 +103,15 @@ void DG_SleepMs(uint32_t ms)
 
 ## 5.4 Keyboard mapping
 
-`DG_GetKey()` reads one 3-byte event from `/dev/kbd0` and maps the HID usage to
-a Doom keycode. Doomgeneric's `TranslateKey()` is a no-op in this tree, so the
-platform must return Doom keys directly.
+The compositor reads raw 3-byte HID events from `/dev/kbd0` and forwards them
+to the focused Wayland client as `WL_EVT_RAWKEY` (`a=usage`, `b=pressed`,
+`c=modifiers`). `DG_DrawFrame()` stores them in a 64-entry queue, and
+`DG_GetKey()` pops one event and maps the HID usage to a Doom keycode.
+Doomgeneric's `TranslateKey()` is a no-op in this tree, so the platform must
+return Doom keys directly.
 
 ```c
-typedef struct { u8 usage; u8 pressed; u8 modifiers; } RawKey;
+typedef struct { u8 usage; u8 pressed; u8 modifiers; } KeyEvent;
 ```
 
 Mapping:
@@ -192,12 +196,11 @@ therefore launches Doom through the compositor:
 - The compositor panel also has a **Doom** button at `x=386..478` that calls
   `wl_spawn_client("DOOM.ELF", "DOOM")` directly.
 
-A dedicated `/dev/kbd0` read is used instead of compositor key routing. The
-compositor still receives ASCII key events and forwards them to the focused
-terminal; Doom's raw events are independent, so both can observe the same
-physical keys. This is the simplest first-port design; the cleaner long-term
-design is to extend `WL_EVT_KEY` with raw usage/pressed fields and route keys
-only to the focused window.
+Raw key events are routed through the compositor. `compositor.c` opens
+`/dev/kbd0`, reads `KeyEvent` records, and sends `WL_EVT_RAWKEY` to the
+topmost window only. This makes keyboard focus work correctly: pressing keys
+while the terminal is focused goes to the shell, not to Doom. The terminal
+continues to use the ASCII `WL_EVT_KEY` stream.
 
 ## 5.7 `DG_SetWindowTitle`
 

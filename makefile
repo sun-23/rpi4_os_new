@@ -59,7 +59,7 @@ TARGET_IMG := $(BUILD_DIR)/kernel8.img
 TARGET_ASM := $(BUILD_DIR)/kernel8.asm
 SD_IMG     := $(BUILD_DIR)/sd.img
 
-.PHONY: all kernel user doom clean run run-gdb disasm
+.PHONY: all kernel user doom clean run run-usb-audio run-gdb disasm
 
 all: kernel
 
@@ -110,6 +110,16 @@ QEMU_USB_FLAGS = -device qemu-xhci,bus=pcie.1,id=xhci,msi=off,msix=off \
                  -device usb-kbd,bus=xhci.0,id=k1 \
                  -device usb-mouse,bus=xhci.0,id=m1
 
+# USB Audio Class test device. On macOS the default is CoreAudio so that
+# `make run-usb-audio` is audible. Use QEMU_AUDIODEV=none for a silent
+# enumeration/stream test, or QEMU_AUDIODEV=sdl where QEMU has SDL audio.
+UNAME_S := $(shell uname -s)
+ifeq ($(UNAME_S),Darwin)
+QEMU_AUDIODEV ?= coreaudio
+else
+QEMU_AUDIODEV ?= none
+endif
+
 # Create a 64 MB FAT32 SD card image containing the user ELFs and, when
 # present, DOOM.ELF + DOOM1.WAD.
 $(SD_IMG): $(SD_FILES) tools/mkfs_fat32.py
@@ -127,8 +137,24 @@ run: $(TARGET_IMG)
 	$(QEMU) -M raspi4b -cpu cortex-a72 -m 2G -smp 4 \
 		-kernel $(TARGET_IMG) \
 		-dtb bcm2711-rpi-4-b.dtb \
-  		-drive file=$(SD_IMG),if=sd,format=raw \
+		-drive file=$(SD_IMG),if=sd,format=raw \
 		$(QEMU_USB_FLAGS) \
+		-display cocoa \
+		-serial stdio
+
+
+# -audiodev $(QEMU_AUDIODEV),id=snd0 \
+# -audiodev wav,id=snd0,path=$(CURDIR)/usb-test.wav \
+# Same as `make run`, plus QEMU's USB Audio Class 1.0 device.
+run-usb-audio: $(TARGET_IMG)
+	@test -f $(SD_IMG) || $(MAKE) sd
+	$(QEMU) -M raspi4b -cpu cortex-a72 -m 2G -smp 4 \
+		-kernel $(TARGET_IMG) \
+		-dtb bcm2711-rpi-4-b.dtb \
+		-drive file=$(SD_IMG),if=sd,format=raw \
+		$(QEMU_USB_FLAGS) \
+		-audiodev $(QEMU_AUDIODEV),id=snd0 \
+		-device usb-audio,bus=xhci.0,audiodev=snd0 \
 		-display cocoa \
 		-serial stdio
 

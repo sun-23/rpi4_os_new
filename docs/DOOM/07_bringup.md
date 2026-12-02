@@ -83,7 +83,7 @@ No `IWAD not found`, FP/SIMD trap, kernel panic, or assertion appears.
 | `ESR_EL1` FP/SIMD trap (`EC=0x07`) | float path left in Doom or libc compiled with FP | Step 4 no-FP patches/flags |
 | Window opens but stays black | `DG_DrawFrame` not called or alpha not set | Step 5 `DG_DrawFrame`, `0xFF000000` OR, `wl_commit` |
 | Screen updates very slowly | full-window commit plus QEMU display emulation; WAD reads | compositor damage rect, WAD caching, QEMU vs hardware |
-| Keyboard does nothing | `/dev/kbd0` not opened, raw events not generated, or mapping missing | Step 1 raw test, Step 5 `DG_GetKey` |
+| Keyboard does nothing | compositor did not open `/dev/kbd0`, raw events not generated, or mapping missing | Step 1 raw test, Step 5 `DG_GetKey`, compositor raw kbd fd |
 | Keys work but arrows/Ctrl/Shift do not | HID usage mapping missing or Doom keycode wrong | Step 1/5 mapping table |
 | `doom` prints "needs the Wayland compositor" | shell is not running under `wl_term` (no fd 4) | start from the desktop terminal or panel button |
 | Mouse look unusable | mouse not wired; `usemouse` default 0 | leave mouse off for the first port |
@@ -108,11 +108,11 @@ the mapped Doom key at the platform layer, then compare against
 
 Keyboard focus options:
 
-- **Direct `/dev/kbd0`** (used by the port): simplest; the compositor and Doom
-  may both see the same physical keys if a terminal is also running.
-- **Compositor-routed raw events**: add raw usage/pressed to `WL_EVT_KEY` and
-  let the compositor send keys only to the focused window. This is the
-  cleaner long-term design but requires protocol/compositor changes.
+- **Compositor-routed raw events** (used by the port): the compositor reads
+  `/dev/kbd0` and sends `WL_EVT_RAWKEY` only to the focused window. Doom keeps
+  a small event queue and no longer opens the raw device directly.
+- **Direct `/dev/kbd0`**: simpler, but every process that opens it sees all
+  keys regardless of window focus. Do not use this for a windowed game.
 
 ## 7.5 Display and compositor
 

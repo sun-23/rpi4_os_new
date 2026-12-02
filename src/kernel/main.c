@@ -20,6 +20,7 @@
 #include "xhci.h"
 #include "pcie.h"
 #include "pwm_audio.h"
+#include "usb_audio.h"
 
 extern void trapret(void);
 
@@ -118,6 +119,7 @@ void kmain(void)
     smp_init();
 
     usbhid_init();
+    usb_audio_init();
     uart_enable_rx_irq(); // Call uart_enable_rx_irq() during kernel startup right after gic_init_distributor() and usbhid_init()
     if (pcie_init())
     {
@@ -128,8 +130,8 @@ void kmain(void)
      created in kmain() so it gets procs[0] and pid == 1 */
     kthread_create("init", init_boot_thread);
 
-    // Bring up the PWM audio device after init gets procs[0]/pid 1. The
-    // driver creates its own "audio" kernel thread.
+    // Bring up the PWM fallback after init gets procs[0]/pid 1. PWM
+    // creates its own kernel thread; USB audio was initialized before xHCI.
     pwm_audio_init();
 
     // kthread_create("worker_a", worker_a);

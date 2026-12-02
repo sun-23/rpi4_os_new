@@ -4,10 +4,11 @@
 // 64 KB PCM ring buffer. It deliberately avoids DMA: the thread busy-waits
 // for FIFO space and therefore consumes one core while audio is playing.
 // The user-visible device is /dev/audio with a fixed format:
-//   44100 Hz, signed 16-bit little-endian, stereo interleaved.
+//   48000 Hz, signed 16-bit little-endian, stereo interleaved.
 
 #include "aarch64.h"
 #include "define.h"
+#include "pcie.h"
 #include "printf.h"
 #include "proc.h"
 #include "pwm_audio.h"
@@ -38,7 +39,7 @@
 
 // BCM2711 audio jack uses PWM1 at 0xFE20C800. The reference driver runs
 // the PWM clock at 125 MHz (PLLD 750 MHz / 6) and picks the largest range
-// that gives 44100 samples/second.
+// that gives 48000 samples/second.
 #define PWM_CLOCK_HZ 125000000U
 #define PWM_RANGE ((PWM_CLOCK_HZ + PWM_AUDIO_RATE / 2U) / PWM_AUDIO_RATE)
 
@@ -69,33 +70,6 @@ static u32 audio_r;
 static u32 audio_w;
 static int audio_cond;
 static bool audio_ready;
-static volatile bool probe_active;
-static volatile bool probe_faulted;
-
-// Optional hardware probe. QEMU's raspi4b machine does not implement the
-// BCM2711 PWM block, so a raw read would otherwise panic. The synchronous
-// exception handler calls pwm_audio_probe_fault() for a fault inside the
-// PWM page and resumes after the single ldr instruction.
-static bool pwm_block_present(void)
-{
-    u32 value;
-    probe_faulted = false;
-    probe_active = true;
-    asm volatile("ldr %w0, [%1]" : "=r"(value) : "r"((u64)PWM_CTL) : "memory");
-    probe_active = false;
-    (void)value;
-    return !probe_faulted;
-}
-
-bool pwm_audio_probe_fault(u64 far)
-{
-    if (!probe_active || far < PWM_BASE || far >= PWM_BASE + 0x1000U)
-        return false;
-    probe_active = false;
-    probe_faulted = true;
-    return true;
-}
-
 static void pwm_delay_us(u32 us)
 {
     u64 freq = get_clock_frequency();
@@ -118,7 +92,13 @@ static void pwm_fifo_put(u32 word)
             device_put_u32(PWM_FIF1, word);
             return;
         }
-        arch_yield();
+        // Mostly spin to keep the FIFO fed, but periodically yield so a
+        // flooded/misconfigured PWM clock cannot starve the compositor and
+        // USB HID interrupt handling.
+        if ((spin & 0x3FU) == 0)
+            yield();
+        else
+            arch_yield();
     }
 }
 
@@ -180,9 +160,9 @@ bool pwm_audio_init(void)
 
     initlock(&audio_lock, "pwm_audio");
 
-    if (!pwm_block_present())
+    if (pcie_is_qemu())
     {
-        kprintf("pwm_audio: PWM block is not present (QEMU?); audio disabled\n");
+        kprintf("pwm_audio: QEMU machine has no BCM2711 PWM block; audio disabled\n");
         return false;
     }
 
@@ -268,24 +248,24 @@ isize pwm_audio_write_bytes(const void *buf, usize len)
     usize total = 0;
 
     acquire(&audio_lock);
-    while (total < len)
+
+    // Non-blocking for the same reason as USB audio: never stall Doom's
+    // render/input loop. If the ring is full, drop the excess.
+    u32 space = AUDIO_RING_SIZE - (audio_w - audio_r);
+    usize chunk = MIN((usize)space, len);
+    chunk &= ~(usize)3;
+    if (chunk == 0)
     {
-        while ((audio_w - audio_r) == AUDIO_RING_SIZE)
-            sleep(&audio_cond, &audio_lock);
-
-        u32 space = AUDIO_RING_SIZE - (audio_w - audio_r);
-        usize chunk = MIN((usize)space, len - total);
-        chunk &= ~(usize)3;
-        if (chunk == 0)
-            continue;
-
-        for (usize i = 0; i < chunk; i++)
-            audio_ring[(audio_w + (u32)i) & AUDIO_RING_MASK] = p[total + i];
-
-        audio_w += (u32)chunk;
-        total += chunk;
-        wakeup(&audio_cond);
+        release(&audio_lock);
+        return 0;
     }
+
+    for (usize i = 0; i < chunk; i++)
+        audio_ring[(audio_w + (u32)i) & AUDIO_RING_MASK] = p[total + i];
+
+    audio_w += (u32)chunk;
+    total += chunk;
+    wakeup(&audio_cond);
     release(&audio_lock);
 
     return (isize)total;

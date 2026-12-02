@@ -92,6 +92,13 @@ void pci_cfg_write32(u32 bus, u32 dev, u32 fn, u32 reg, u32 val)
     device_put_u32(PCIE_BASE + PCIE_EXT_CFG_DATA + (reg & ~3UL), val);
 }
 
+static bool qemu_machine;
+
+bool pcie_is_qemu(void)
+{
+    return qemu_machine;
+}
+
 bool pcie_init(void)
 {
     kprintf("pcie: initializing BCM2711 PCIe Root Complex...\n");
@@ -205,6 +212,10 @@ bool pcie_init(void)
     kprintf("pcie: link up! endpoint 01:00.0 VID=0x%x DID=0x%x\n", vid, did);
     if (vid == 0xFFFFU)
         return false;
+
+    // QEMU's raspi4b uses qemu-xhci (0x1b36:0x000d); a real Pi 4B uses the
+    // VL805 (0x1106:0x3483). QEMU does not implement the BCM2711 PWM block.
+    qemu_machine = (vid == 0x1b36U && did == 0x000dU);
 
     // 9. Load/refresh the VL805 firmware through the VideoCore mailbox before
     //    programming its BARs. The firmware reset can clear endpoint config.

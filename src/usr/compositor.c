@@ -833,7 +833,8 @@ void _start(void)
 
     int mfd = open("/dev/mouse0", O_RDONLY | O_NONBLOCK);
     int kfd = open("/dev/console", O_RDONLY | O_NONBLOCK);
-    printf("compositor: mouse fd=%d, kbd fd=%d\n", mfd, kfd);
+    int rkfd = open("/dev/kbd0", O_RDONLY | O_NONBLOCK);
+    printf("compositor: mouse fd=%d, kbd fd=%d, raw kbd fd=%d\n", mfd, kfd, rkfd);
 
     // Autostart default Raspberry Pi OS lightweight apps
     wl_spawn_client("wl_paint.elf", "Wayland Paint");
@@ -924,7 +925,19 @@ void _start(void)
             }
         }
 
-        // 2. Forward keyboard input to focused Wayland client
+        // 2. Forward raw keyboard press/release events to the focused client.
+        // Doom uses these for key-up and game controls; terminal clients
+        // ignore them and keep using the ASCII stream below.
+        KeyEvent raw;
+        while (rkfd >= 0 && read(rkfd, &raw, sizeof(raw)) == (i64)sizeof(raw))
+        {
+            if (z_count > 0)
+                send_event(z_order[z_count - 1], WL_EVT_RAWKEY,
+                           (int)raw.usage, (int)raw.pressed,
+                           (int)raw.modifiers, 0);
+        }
+
+        // 3. Forward ASCII keyboard input to the focused Wayland client
         char kc;
         while (kfd >= 0 && read(kfd, &kc, 1) == 1)
         {
@@ -1152,6 +1165,8 @@ cleanup:
     }
     if (kfd >= 0)
         close(kfd);
+    if (rkfd >= 0)
+        close(rkfd);
     if (mfd >= 0)
         close(mfd);
     close(fbfd);

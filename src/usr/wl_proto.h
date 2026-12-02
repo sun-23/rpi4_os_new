@@ -21,6 +21,7 @@ enum
     WL_EVT_POINTER_BUTTON = 2, // a=local_x, b=local_y, c=buttons, d=pressed(1)/released(0)
     WL_EVT_KEY = 3,            // a=ascii_char
     WL_EVT_CLOSE = 4,
+    WL_EVT_RAWKEY = 5,         // a=usage, b=pressed, c=modifiers
 };
 
 typedef struct

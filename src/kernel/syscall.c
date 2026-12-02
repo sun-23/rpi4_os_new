@@ -10,6 +10,7 @@
 #include "file.h"
 #include "fb.h"
 #include "shm.h"
+#include "audio.h"
 #include "pwm_audio.h"
 
 #define USER_MMAP_BASE 0x40000000ULL
@@ -320,7 +321,7 @@ static i64 sys_openat(Trapframe *tf)
     }
     else if (path_is_audio(path))
     {
-        if (!pwm_audio_ready())
+        if (!audio_ready())
         {
             file_close(f);
             return -1;
@@ -653,15 +654,6 @@ void handle_sync_c(Trapframe *tf)
         {
             tf->regs[0] = (u64)ret;
         }
-        return;
-    }
-
-    // Optional-device probes (PWM audio) recover from a same-EL data abort
-    // by skipping the single faulting ldr. This lets QEMU, which does not
-    // implement the BCM2711 PWM block, boot with audio disabled.
-    if (ec == 0x25 && pwm_audio_probe_fault(arch_get_far()))
-    {
-        tf->elr_el1 += 4;
         return;
     }
 

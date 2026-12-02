@@ -1,7 +1,8 @@
 // doomgeneric platform layer for the xv6-rpi4 desktop.
 //
 // Display: one 640x400 Wayland client surface managed by src/usr/compositor.c.
-// Input:   raw HID press/release events from /dev/kbd0 (Step 1).
+// Input:   raw HID press/release events routed by the compositor to the
+//          focused client (no direct /dev/kbd0 access).
 // Time:    SYS_sysinfo uptime in milliseconds.
 //
 // This file is linked with src/usr/ulib.c, src/usr/libc/libc.c and
@@ -21,16 +22,12 @@
 #define DOOM_W DOOMGENERIC_RESX
 #define DOOM_H DOOMGENERIC_RESY
 
-// Must match struct KeyEvent in src/kernel/usbhid.h.
-typedef struct
-{
-    u8 usage;
-    u8 pressed;
-    u8 modifiers;
-} RawKey;
+#define KEYQ_SIZE 64
 
 static WlSurface surface;
-static int kbd_fd = -1;
+static KeyEvent keyq[KEYQ_SIZE];
+static u32 keyq_r;
+static u32 keyq_w;
 
 static unsigned char hid_to_doom(uint8_t usage)
 {
@@ -100,12 +97,8 @@ void DG_Init(void)
         exit(1);
     }
 
-    kbd_fd = open("/dev/kbd0", O_RDONLY | O_NONBLOCK);
-    if (kbd_fd < 0)
-    {
-        printf("doom: /dev/kbd0 open failed\n");
-        exit(1);
-    }
+    keyq_r = 0;
+    keyq_w = 0;
 
     // Clear the surface so the window is black until the first frame.
     if (surface.pixels)
@@ -122,7 +115,18 @@ void DG_DrawFrame(void)
     WlMsg ev;
     while (wl_poll_event(&ev))
     {
-        if (ev.opcode == WL_EVT_CLOSE)
+        if (ev.opcode == WL_EVT_RAWKEY)
+        {
+            if ((keyq_w - keyq_r) < KEYQ_SIZE)
+            {
+                KeyEvent *ke = &keyq[keyq_w & (KEYQ_SIZE - 1)];
+                ke->usage = (u8)ev.a;
+                ke->pressed = (u8)ev.b;
+                ke->modifiers = (u8)ev.c;
+                keyq_w++;
+            }
+        }
+        else if (ev.opcode == WL_EVT_CLOSE)
         {
             wl_destroy_surface(&surface);
             exit(0);
@@ -157,12 +161,11 @@ uint32_t DG_GetTicksMs(void)
 
 int DG_GetKey(int *pressed, unsigned char *key)
 {
-    if (kbd_fd < 0)
+    if (keyq_r == keyq_w)
         return 0;
 
-    RawKey ev;
-    if (read(kbd_fd, &ev, sizeof(ev)) != (i64)sizeof(ev))
-        return 0;
+    KeyEvent ev = keyq[keyq_r & (KEYQ_SIZE - 1)];
+    keyq_r++;
 
     unsigned char dk = hid_to_doom(ev.usage);
     if (dk == 0)

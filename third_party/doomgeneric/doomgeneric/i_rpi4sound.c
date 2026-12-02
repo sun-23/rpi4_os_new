@@ -1,6 +1,6 @@
-// Doom sound module for the xv6-rpi4 PWM audio device (/dev/audio).
+// Doom sound module for the xv6-rpi4 audio device (/dev/audio).
 //
-// The kernel device has a fixed format: 44100 Hz, S16_LE, stereo. Doom's
+// The kernel device has a fixed format: 48000 Hz, S16_LE, stereo. Doom's
 // DMX sound effects are 8-bit unsigned mono, usually at 11025 Hz, so this
 // module mixes a small fixed number of channels and resamples with integer
 // fixed-point arithmetic.
@@ -22,7 +22,7 @@
 #include "ulib.h"
 
 #define NUM_CHANNELS 16
-#define AUDIO_RATE 44100U
+#define AUDIO_RATE 48000U
 
 typedef struct
 {
@@ -76,7 +76,7 @@ static boolean RPI4_Init(boolean use_prefix)
     memset(channels, 0, sizeof(channels));
     last_ms = DG_GetTicksMs();
     sound_initialized = true;
-    fprintf(stderr, "rpi4sound: PWM audio initialized (%u Hz S16 stereo)\n",
+    fprintf(stderr, "rpi4sound: /dev/audio initialized (%u Hz S16 stereo)\n",
             AUDIO_RATE);
     return true;
 }
@@ -203,6 +203,28 @@ static void RPI4_UpdateSound(void)
 
     static int16_t mix[4410 * 2];
 
+    // Compute the per-channel gains once per update instead of once per
+    // output frame. The old inner-loop division by 127 was a measurable CPU
+    // cost while Doom was rendering.
+    int32_t lgain[NUM_CHANNELS];
+    int32_t rgain[NUM_CHANNELS];
+    for (int i = 0; i < NUM_CHANNELS; i++)
+    {
+        DoomChannel *c = &channels[i];
+        int32_t l = ((254 - c->sep) * c->vol) / 127;
+        int32_t r = (c->sep * c->vol) / 127;
+        if (l < 0)
+            l = 0;
+        else if (l > 255)
+            l = 255;
+        if (r < 0)
+            r = 0;
+        else if (r > 255)
+            r = 255;
+        lgain[i] = l;
+        rgain[i] = r;
+    }
+
     for (uint32_t f = 0; f < frames; f++)
     {
         int32_t l = 0;
@@ -215,19 +237,8 @@ static void RPI4_UpdateSound(void)
                 continue;
 
             int32_t s = (int32_t)c->samples[c->pos >> 16] - 128;
-            int32_t lgain = ((254 - c->sep) * c->vol) / 127;
-            int32_t rgain = (c->sep * c->vol) / 127;
-            if (lgain < 0)
-                lgain = 0;
-            if (lgain > 255)
-                lgain = 255;
-            if (rgain < 0)
-                rgain = 0;
-            if (rgain > 255)
-                rgain = 255;
-
-            l += (s * lgain) >> 2;
-            r += (s * rgain) >> 2;
+            l += (s * lgain[i]) >> 2;
+            r += (s * rgain[i]) >> 2;
             c->pos += c->step;
         }
 

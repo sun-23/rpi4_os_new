@@ -87,6 +87,13 @@ typedef struct
     u8 pad;
 } MouseEvent;
 
+typedef struct
+{
+    u8 usage;
+    u8 pressed;
+    u8 modifiers;
+} KeyEvent;
+
 int fb_info(FbInfo *info);
 void *mmap(void *addr, usize length, int prot, int flags, int fd, u64 offset);
 int fb_flush(int x, int y, int w, int h);

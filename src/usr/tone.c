@@ -1,7 +1,8 @@
 // /dev/audio smoke test: 440 Hz square wave for two seconds.
 #include "ulib.h"
+#include <unistd.h>
 
-#define RATE 44100
+#define RATE 48000
 #define FREQ 440
 #define AMPLITUDE 8000
 #define CHUNK_FRAMES 1024
@@ -41,10 +42,14 @@ void _start(void)
         isize n = write(fd, buf, (usize)frames * 4);
         if (n <= 0)
         {
-            printf("tone: write failed\n");
-            break;
+            usleep(10000);
+            continue;
         }
-        written += (int)(n / 4);
+
+        int done = (int)(n / 4);
+        written += done;
+        // /dev/audio is non-blocking now; pace the producer to real time.
+        usleep((unsigned int)((done * 1000000) / RATE));
     }
 
     close(fd);

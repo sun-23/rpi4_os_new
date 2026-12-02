@@ -9,7 +9,7 @@
 #include "fat32.h"
 #include "printf.h"
 #include "string.h"
-#include "pwm_audio.h"
+#include "audio.h"
 
 extern void pipe_close(Pipe *pi, bool writable);
 extern isize pipe_read(Pipe *pi, u64 uva, u64 len, bool nonblock);
@@ -275,7 +275,7 @@ isize file_write(File *f, u64 uva, u64 len)
 
     if (f->type == FD_AUDIO)
     {
-        if (!f->writable || !pwm_audio_ready())
+        if (!f->writable || !audio_ready())
             return -1;
 
         Proc *p = myproc();
@@ -310,12 +310,14 @@ isize file_write(File *f, u64 uva, u64 len)
                 copied += n;
             }
 
-            isize n = pwm_audio_write_bytes(kbuf, chunk);
-            if (n <= 0)
+            isize n = audio_write_bytes(kbuf, chunk);
+            if (n < 0)
             {
                 kfree(kbuf);
                 return total > 0 ? (isize)total : -1;
             }
+            if (n == 0)
+                break; // ring full: short write, not a fatal error
 
             total += (usize)n;
             if ((usize)n < chunk)

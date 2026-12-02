@@ -5,6 +5,7 @@
 #include "spinlock.h"
 #include "vm.h"
 #include "xhci.h"
+#include "usb_audio.h"
 
 // Capability Register Offsets
 #define XHCI_CAP_CAPLENGTH 0x00UL
@@ -65,6 +66,7 @@
 #define TRB_TC (1U << 1)
 #define TRB_ISP (1U << 2)
 #define TRB_IOC (1U << 5)
+#define TRB_SIA (1U << 31) // Start Isoch ASAP (isochronous TRBs)
 #define TRB_IDT (1U << 6)
 #define TRB_DIR_IN (1U << 16)
 #define TRB_TRT_IN (3U << 16)
@@ -74,6 +76,8 @@
 #define TRB_GET_COMP_CODE(st) (((st) >> 24) & 0xFFU)
 
 #define TRB_TYPE_DISABLE_SLOT 10U
+
+#define AUDIO_ISO_BUFFERS 8U
 
 typedef struct __attribute__((packed))
 {
@@ -227,6 +231,63 @@ static void xhci_handle_hid_transfer(UsbHidDevice *dev, u32 status)
     ring_doorbell(dev->slot_id, dev->intr_ep_num);
 }
 
+static void xhci_audio_submit_packet(UsbHidDevice *dev, u32 idx)
+{
+    u8 *pkt = dev->intr_buf + idx * dev->audio_packet_size;
+    usb_audio_fill_packet(pkt, dev->audio_packet_size);
+    ring_enqueue(dev->intr_ring, &dev->intr_enq, &dev->intr_ccs,
+                 V2P((u64)pkt), dev->audio_packet_size,
+                 TRB_TYPE(TRB_TYPE_NORMAL) | TRB_SIA | TRB_IOC);
+}
+
+void xhci_audio_start(void)
+{
+    if (!xhci.initialized)
+        return;
+
+    acquire(&xhci.lock);
+    for (u32 i = 0; i < XHCI_MAX_SLOTS; i++)
+    {
+        UsbHidDevice *dev = &xhci.hid_devs[i];
+        if (!dev->active || !dev->is_audio || dev->audio_started)
+            continue;
+        if (dev->audio_packet_size == 0 || !dev->intr_buf)
+            continue;
+        if (dev->audio_packet_size * AUDIO_ISO_BUFFERS > PGSIZE)
+            continue;
+
+        dev->audio_started = true;
+        dev->audio_done_idx = 0;
+        for (u32 n = 0; n < AUDIO_ISO_BUFFERS; n++)
+            xhci_audio_submit_packet(dev, n);
+        ring_doorbell(dev->slot_id, dev->audio_ep_num);
+    }
+    release(&xhci.lock);
+}
+
+static void xhci_handle_audio_transfer(UsbHidDevice *dev, u32 status)
+{
+    (void)status;
+    if (!dev->is_audio || dev->audio_packet_size == 0 || !dev->intr_buf)
+        return;
+    if (dev->audio_packet_size * AUDIO_ISO_BUFFERS > PGSIZE)
+        return;
+
+    u32 idx = dev->audio_done_idx;
+    dev->audio_done_idx = (idx + 1U) % AUDIO_ISO_BUFFERS;
+    xhci_audio_submit_packet(dev, idx);
+    ring_doorbell(dev->slot_id, dev->audio_ep_num);
+
+}
+
+static void xhci_handle_transfer(UsbHidDevice *dev, u32 status)
+{
+    if (dev->is_audio)
+        xhci_handle_audio_transfer(dev, status);
+    else
+        xhci_handle_hid_transfer(dev, status);
+}
+
 static void xhci_teardown_port(u8 port_id)
 {
     for (u32 i = 0; i < XHCI_MAX_SLOTS; i++)
@@ -235,7 +296,11 @@ static void xhci_teardown_port(u8 port_id)
         if (dev->active && dev->port_id == port_id)
         {
             u8 slot_id = dev->slot_id;
+            bool was_audio = dev->is_audio;
+            if (was_audio)
+                usb_audio_set_device(false, 0, 0);
             dev->active = false;
+            dev->is_audio = false;
             arch_dsb_sy();
 
             // Queue Disable Slot command without blocking inside IRQ context
@@ -243,8 +308,9 @@ static void xhci_teardown_port(u8 port_id)
                          0, 0, TRB_TYPE(TRB_TYPE_DISABLE_SLOT) | ((u32)slot_id << 24));
             ring_doorbell(0, 0);
 
-            kprintf("xhci: detached USB HID %s on port %u (slot %u)\n",
-                    dev->protocol == 1 ? "Keyboard" : "Mouse", port_id, slot_id);
+            kprintf("xhci: detached USB %s on port %u (slot %u)\n",
+                    was_audio ? "Audio" : (dev->protocol == 1 ? "Keyboard" : "Mouse"),
+                    port_id, slot_id);
         }
     }
 }
@@ -284,7 +350,7 @@ static bool xhci_wait_event(u8 expected_type, u8 expected_slot, u8 *out_slot, u8
                 UsbHidDevice *other = &xhci.hid_devs[slot - 1];
                 if (other->active && (expected_type != TRB_TYPE_TRANSFER_EVT || slot != expected_slot))
                 {
-                    xhci_handle_hid_transfer(other, status);
+                    xhci_handle_transfer(other, status);
                     t = 0;
                     continue;
                 }
@@ -376,6 +442,224 @@ static u8 xhci_convert_interval(u8 bInterval, u8 speed)
     return (u8)i;
 }
 
+static bool xhci_setup_audio(UsbHidDevice *dev, const u8 *desc, u16 total_len,
+                            u8 config_val)
+{
+    u8 iface = 0, alt = 0;
+    u8 ep_addr = 0, ep_interval = 0;
+    u16 mps = 0, channels = 0;
+    u8 subframe = 0, bits = 0;
+    u32 rate = 0;
+    bool recognized = false, have_ep = false;
+    bool in_as = false;
+    u8 cur_iface = 0, cur_alt = 0;
+
+    for (u16 off = 0; off + 2 <= total_len;)
+    {
+        u8 dlen = desc[off];
+        u8 dtype = desc[off + 1];
+        if (dlen < 2 || off + dlen > total_len)
+            break;
+
+        if (dtype == 4 && dlen >= 9) // Interface
+        {
+            cur_iface = desc[off + 2];
+            cur_alt = desc[off + 3];
+            u8 cls = desc[off + 5];
+            u8 sub = desc[off + 6];
+            in_as = (cls == 0x01 && sub == 0x02 && cur_alt > 0);
+            if (in_as)
+            {
+                recognized = true;
+                iface = cur_iface;
+                alt = cur_alt;
+            }
+        }
+        else if (dtype == 0x24 && dlen >= 8 && in_as && desc[off + 2] == 0x02)
+        {
+            // Class-specific AS Format Type I descriptor.
+            if (desc[off + 3] == 1)
+            {
+                channels = desc[off + 4];
+                subframe = desc[off + 5];
+                bits = desc[off + 6];
+                u8 nfreq = desc[off + 7];
+
+                if (nfreq > 0)
+                {
+                    u32 first = 0;
+                    bool has48000 = false;
+                    for (u8 fi = 0; fi < nfreq; fi++)
+                    {
+                        u16 p = (u16)(off + 8 + fi * 3);
+                        if (p + 3 > off + dlen)
+                            break;
+                        u32 r = (u32)desc[p] |
+                                ((u32)desc[p + 1] << 8) |
+                                ((u32)desc[p + 2] << 16);
+                        if (fi == 0)
+                            first = r;
+                        if (r == 48000)
+                            has48000 = true;
+                    }
+                    rate = has48000 ? 48000 : first;
+                }
+                else if (dlen >= 14)
+                {
+                    // Continuous range: tSamFreq1 (min) and tSamFreq2 (max).
+                    u32 lo = (u32)desc[off + 8] |
+                             ((u32)desc[off + 9] << 8) |
+                             ((u32)desc[off + 10] << 16);
+                    u32 hi = (u32)desc[off + 11] |
+                             ((u32)desc[off + 12] << 8) |
+                             ((u32)desc[off + 13] << 16);
+                    if (48000 >= lo && 48000 <= hi)
+                        rate = 48000;
+                }
+            }
+        }
+        else if (dtype == 5 && dlen >= 7 && in_as) // Endpoint
+        {
+            u8 addr = desc[off + 2];
+            u8 attr = desc[off + 3];
+            u16 epmps = (u16)(((u16)desc[off + 4] |
+                               ((u16)desc[off + 5] << 8)) & 0x7FFU);
+            if ((addr & 0x80U) == 0 && (attr & 0x03U) == 1) // Isoch OUT
+            {
+                ep_addr = addr;
+                mps = epmps;
+                ep_interval = desc[off + 6];
+                have_ep = true;
+            }
+        }
+        off += dlen;
+    }
+
+    if (!recognized)
+        return false;
+
+    if (!have_ep || channels != 2 || subframe != 2 || bits != 16)
+    {
+        kprintf("xhci: audio slot %u unsupported format (ch=%u sub=%u bits=%u ep=%d)\n",
+                dev->slot_id, channels, subframe, bits, have_ep);
+        return true;
+    }
+    if (rate == 0)
+        rate = 48000;
+    if (rate != 48000)
+    {
+        kprintf("xhci: audio slot %u unsupported rate %u\n", dev->slot_id, rate);
+        return true;
+    }
+    if (mps == 0)
+    {
+        kprintf("xhci: audio slot %u invalid packet size %u\n", dev->slot_id, mps);
+        return true;
+    }
+
+    // wMaxPacketSize is an upper bound. The payload per service interval is
+    // determined by the sample rate and interval; use that for TRB length so
+    // devices with padded max packets do not play extra samples.
+    u32 bytes_per_frame = (u32)channels * subframe;
+    u32 frames_per_interval;
+    if (dev->speed >= 3)
+    {
+        u32 microframes = 1U << (ep_interval ? (ep_interval - 1U) : 0U);
+        frames_per_interval = (rate / 8000U) * microframes;
+    }
+    else
+    {
+        u32 ms_interval = ep_interval ? ep_interval : 1U;
+        frames_per_interval = (rate / 1000U) * ms_interval;
+    }
+    u32 packet_bytes = frames_per_interval * bytes_per_frame;
+    if (packet_bytes == 0 || packet_bytes > mps)
+        packet_bytes = mps;
+    if (packet_bytes * AUDIO_ISO_BUFFERS > PGSIZE)
+    {
+        kprintf("xhci: audio slot %u packet pool too small (%u x %u)\n",
+                dev->slot_id, packet_bytes, AUDIO_ISO_BUFFERS);
+        return true;
+    }
+
+    u8 cc = 0;
+    if (!xhci_control_xfer(dev, 0x00, 9, config_val, 0, 0, NULL))
+    {
+        kprintf("xhci: audio SET_CONFIGURATION failed slot %u\n", dev->slot_id);
+        return true;
+    }
+    if (!xhci_control_xfer(dev, 0x01, 11, alt, iface, 0, NULL))
+    {
+        kprintf("xhci: audio SET_INTERFACE(%u,%u) failed slot %u\n",
+                iface, alt, dev->slot_id);
+        return true;
+    }
+
+    // Ask UAC1 devices to run at 48 kHz. QEMU's usb-audio does not implement
+    // the class-specific endpoint request and is already 48 kHz, so skip it
+    // there. Try the endpoint first, then the interface form.
+    if (!pcie_is_qemu())
+    {
+        u8 *freq = xhci.desc_buf;
+        freq[0] = (u8)(rate & 0xFF);
+        freq[1] = (u8)((rate >> 8) & 0xFF);
+        freq[2] = (u8)((rate >> 16) & 0xFF);
+        if (!xhci_control_xfer(dev, 0x22, 0x01, 0x0100, ep_addr, 3, freq))
+        {
+            if (!xhci_control_xfer(dev, 0x22, 0x01, 0x0100, iface, 3, freq))
+                kprintf("xhci: audio slot %u did not accept 48 kHz SET_CUR\n",
+                        dev->slot_id);
+        }
+    }
+
+    // Configure the isochronous OUT endpoint. DCI = endpoint_number * 2.
+    u8 dci = (u8)((ep_addr & 0x0FU) * 2U);
+    u8 *in_ctx = xhci.in_ctx_buf;
+    zero_page(in_ctx);
+    u32 *icc = (u32 *)in_ctx;
+    icc[1] = (1U << 0) | (1U << dci);
+
+    u32 *sc = (u32 *)(in_ctx + xhci.ctx_size);
+    sc[0] = ((u32)dci << 27) | ((u32)dev->speed << 20);
+    sc[1] = ((u32)dev->port_id << 16);
+
+    u8 interval = xhci_convert_interval(ep_interval, dev->speed);
+    u32 *iep = (u32 *)(in_ctx + ((u32)dci + 1U) * xhci.ctx_size);
+    iep[0] = ((u32)interval << 16);
+    iep[1] = ((u32)mps << 16) | (1U << 3); // Isoch OUT (type 1), CErr=0
+    u64 ring_pa = V2P((u64)dev->intr_ring) | 1ULL;
+    iep[2] = (u32)ring_pa;
+    iep[3] = (u32)(ring_pa >> 32);
+    iep[4] = (u32)packet_bytes | ((u32)mps << 16); // Avg TRB length + Max ESIT payload
+
+    if (!xhci_send_cmd(V2P((u64)in_ctx), 0,
+                       TRB_TYPE(TRB_TYPE_CONFIG_EP) | ((u32)dev->slot_id << 24),
+                       NULL, &cc))
+    {
+        kprintf("xhci: audio Configure Endpoint failed slot %u (cc=%u)\n",
+                dev->slot_id, cc);
+        return true;
+    }
+
+    dev->is_audio = true;
+    dev->active = true;
+    dev->audio_iface = iface;
+    dev->audio_alt = alt;
+    dev->audio_ep_num = dci;
+    dev->audio_mps = mps;
+    dev->audio_interval = ep_interval;
+    dev->audio_rate = rate;
+    dev->audio_packet_size = packet_bytes;
+    dev->audio_done_idx = 0;
+    dev->audio_started = false;
+
+    usb_audio_set_device(true, rate, packet_bytes);
+
+    kprintf("xhci: enumerated USB Audio on port %u (slot %u, dci %u, %u Hz, %u B/pkt)\n",
+            dev->port_id, dev->slot_id, dci, rate, packet_bytes);
+    return true;
+}
+
 static void xhci_setup_hid_device(u8 port_idx, u8 speed)
 {
     u8 slot_id = 0, cc = 0;
@@ -411,11 +695,20 @@ static void xhci_setup_hid_device(u8 port_idx, u8 speed)
     zero_page(xhci.desc_buf);
 
     dev->active = false;
+    dev->is_audio = false;
     dev->slot_id = slot_id;
     dev->port_id = port_idx + 1;
     dev->speed = speed;
     dev->protocol = 0;
     dev->iface_num = 0;
+    dev->audio_iface = 0;
+    dev->audio_alt = 0;
+    dev->audio_ep_num = 0;
+    dev->audio_mps = 0;
+    dev->audio_interval = 0;
+    dev->audio_rate = 0;
+    dev->audio_packet_size = 0;
+    dev->audio_done_idx = 0;
     dev->intr_ep_num = 0;
     dev->intr_mps = 0;
     dev->intr_interval = 0;
@@ -476,8 +769,13 @@ static void xhci_setup_hid_device(u8 port_idx, u8 speed)
         return;
     }
 
-    // Parse descriptors for bInterfaceClass == 0x03 (HID), bInterfaceSubClass == 0x01 (Boot)
     u8 config_val = desc_buf[5];
+
+    // USB Audio Class 1.0 devices are handled by a separate isochronous path.
+    if (xhci_setup_audio(dev, desc_buf, total_len, config_val))
+        return;
+
+    // Parse descriptors for bInterfaceClass == 0x03 (HID), bInterfaceSubClass == 0x01 (Boot)
     bool found_hid = false;
     u8 cur_iface = 0, cur_proto = 0;
 
@@ -791,7 +1089,7 @@ void xhci_poll(void)
                 UsbHidDevice *dev = &xhci.hid_devs[slot - 1];
                 if (dev->active)
                 {
-                    xhci_handle_hid_transfer(dev, status);
+                    xhci_handle_transfer(dev, status);
                 }
             }
             else if (type == TRB_TYPE_PORT_CHG_EVT)

@@ -228,9 +228,10 @@ void _start(void)
 
 Put it in the SD image temporarily and run it from the shell.
 
-The actual Doom platform layer
-(`third_party/doomgeneric/doomgeneric/doomgeneric_rpi4.c`) opens
-`/dev/kbd0` with `O_NONBLOCK`, reads one `RawKey` event per call, maps HID
-usages to Doom keycodes, and returns press/release separately. The terminal
-launch path uses the compositor (`WL_REQ_SPAWN`), so the shell itself does not
-need to keep the raw keyboard device open.
+The actual Doom platform layer no longer opens `/dev/kbd0` directly. The
+compositor opens it, reads one `KeyEvent` per call, and forwards
+`WL_EVT_RAWKEY` to the focused window. Doom's `DG_DrawFrame()` queues those
+events and `DG_GetKey()` maps HID usages to Doom keycodes, returning press and
+release separately. The terminal launch path uses the compositor
+(`WL_REQ_SPAWN`), so the shell itself does not need to keep the raw keyboard
+device open.
