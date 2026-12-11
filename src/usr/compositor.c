@@ -7,6 +7,7 @@
 */
 #include "wl_proto.h"
 #include "wl_font.h"
+#include <string.h>
 
 // errno values for non-blocking I/O
 #ifndef EAGAIN
@@ -56,12 +57,16 @@ typedef struct
 } WlClientSlot;
 
 static FbInfo fb;
-static u8 *frontbuf;
-static u8 *backbuf;
+static u8 *frontbuf;      // base of the mapped double-height framebuffer
+static u8 *hwbases[2];    // the two scanout halves
+static int hw_count = 1;  // 2 when the kernel reports a double buffer
+static u8 *backbuf;       // software render target
 static DirtyRect dirty;        // scene damage (windows/panel/content)
 static DirtyRect cursor_dirty; // cursor-only damage (old + new position)
 static DirtyRect paint_clip;
 static bool paint_clip_active;
+static DirtyRect render_clip;
+static bool render_clip_active;
 
 static u32 cursor_save[CUR_H][CUR_W];
 static bool cursor_saved = false;
@@ -166,23 +171,42 @@ static void commit_rect(DirtyRect *r)
     if (!r->valid)
         return;
 
-    for (int y = r->y0; y < r->y1; y++)
+    // Keep both scanout halves identical so a page flip can switch between
+    // them at any time without showing a stale frame.
+    for (int h = 0; h < hw_count; h++)
     {
-        u32 *dst = (u32 *)(frontbuf + (u32)y * fb.pitch);
-        const u32 *src = (const u32 *)(backbuf + (u32)y * fb.pitch);
-        for (int x = r->x0; x < r->x1; x++)
-            dst[x] = src[x];
+        u8 *dst_base = hwbases[h];
+        for (int y = r->y0; y < r->y1; y++)
+        {
+            u32 *dst = (u32 *)(dst_base + (u32)y * fb.pitch);
+            const u32 *src = (const u32 *)(backbuf + (u32)y * fb.pitch);
+            memcpy(dst + r->x0, src + r->x0,
+                   (usize)(r->x1 - r->x0) * sizeof(u32));
+        }
     }
 
-    // frontbuf is a cacheable mmap now, so publish only the dirty rectangle.
+    // The mapping is cacheable, so publish only the dirty rectangle.
     fb_flush(r->x0, r->y0, r->x1 - r->x0, r->y1 - r->y0);
     r->valid = false;
 }
 
 static void compositor_commit(void)
 {
+    bool any = dirty.valid || cursor_dirty.valid;
     commit_rect(&dirty);
     commit_rect(&cursor_dirty);
+
+    // Present the frame with a VideoCore virtual-offset page flip when the
+    // kernel allocated a double-height framebuffer.
+    if (any && hw_count > 1)
+    {
+        static bool warned;
+        if (fb_flip() < 0 && !warned)
+        {
+            printf("compositor: fb_flip failed\n");
+            warned = true;
+        }
+    }
 }
 
 static void back_rect(int x, int y, int w, int h, u32 col)
@@ -212,6 +236,17 @@ static void back_rect(int x, int y, int w, int h, u32 col)
         if (y1 > paint_clip.y1)
             y1 = paint_clip.y1;
     }
+    if (render_clip_active)
+    {
+        if (x0 < render_clip.x0)
+            x0 = render_clip.x0;
+        if (y0 < render_clip.y0)
+            y0 = render_clip.y0;
+        if (x1 > render_clip.x1)
+            x1 = render_clip.x1;
+        if (y1 > render_clip.y1)
+            y1 = render_clip.y1;
+    }
 
     if (x0 >= x1 || y0 >= y1)
         return;
@@ -230,9 +265,12 @@ static void back_text(int x, int y, const char *s, u32 col)
         if (gx >= (int)fb.width || gy >= (int)fb.height)
             break;
 
-        if (paint_clip_active &&
-            (gx + WL_GLYPH_W <= paint_clip.x0 || gx >= paint_clip.x1 ||
-             gy + WL_GLYPH_H <= paint_clip.y0 || gy >= paint_clip.y1))
+        if ((paint_clip_active &&
+             (gx + WL_GLYPH_W <= paint_clip.x0 || gx >= paint_clip.x1 ||
+              gy + WL_GLYPH_H <= paint_clip.y0 || gy >= paint_clip.y1)) ||
+            (render_clip_active &&
+             (gx + WL_GLYPH_W <= render_clip.x0 || gx >= render_clip.x1 ||
+              gy + WL_GLYPH_H <= render_clip.y0 || gy >= render_clip.y1)))
             continue;
 
         u8 rows[7];
@@ -558,6 +596,17 @@ static void draw_surface_window(int slot, bool focused)
         if (y1 > paint_clip.y1)
             y1 = paint_clip.y1;
     }
+    if (render_clip_active)
+    {
+        if (x0 < render_clip.x0)
+            x0 = render_clip.x0;
+        if (y0 < render_clip.y0)
+            y0 = render_clip.y0;
+        if (x1 > render_clip.x1)
+            x1 = render_clip.x1;
+        if (y1 > render_clip.y1)
+            y1 = render_clip.y1;
+    }
 
     if (x0 >= x1 || y0 >= y1)
         return;
@@ -566,19 +615,30 @@ static void draw_surface_window(int slot, bool focused)
     {
         u32 *dst = (u32 *)(backbuf + (u32)sy * fb.pitch);
         const u32 *src = c->shm_pixels + (sy - cy0) * c->w;
-        for (int sx = x0; sx < x1; sx++)
-            dst[sx] = src[sx - c->x];
+        memcpy(dst + x0, src + (x0 - c->x), (usize)(x1 - x0) * sizeof(u32));
     }
 }
 
 static void render_scene(u64 uptime_ms)
 {
+    render_clip = dirty;
+    render_clip_active = dirty.valid;
+    if (!render_clip_active)
+    {
+        render_clip.x0 = 0;
+        render_clip.y0 = 0;
+        render_clip.x1 = (int)fb.width;
+        render_clip.y1 = (int)fb.height;
+        render_clip_active = true;
+    }
+
     back_rect(0, PANEL_H, (int)fb.width, (int)fb.height - PANEL_H, COL_WALLPAPER);
     for (int i = 0; i < z_count; i++)
     {
         draw_surface_window(z_order[i], i == z_count - 1);
     }
     draw_top_panel(uptime_ms);
+    render_clip_active = false;
 }
 
 static void export_bmp_from_buf(const char *filename, const u8 *src_fb)
@@ -818,14 +878,28 @@ void _start(void)
     printf("compositor: fb %dx%d pitch=%d\n", fb.width, fb.height, fb.pitch);
 
     u32 fb_bytes = fb.pitch * fb.height;
-    frontbuf = (u8 *)mmap(0, fb_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fbfd, 0);
+    u32 map_bytes = fb.size ? fb.size : fb_bytes;
+
+    frontbuf = (u8 *)mmap(0, map_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fbfd, 0);
     backbuf = (u8 *)sbrk((int)fb_bytes);
     if (frontbuf == (u8 *)-1 || backbuf == (u8 *)-1)
     {
         printf("compositor: buffer alloc failed\n");
         exit(1);
     }
-    printf("compositor: buffers allocated\n");
+
+    hwbases[0] = frontbuf;
+    if (map_bytes >= fb_bytes * 2)
+    {
+        hwbases[1] = frontbuf + fb_bytes;
+        hw_count = 2;
+    }
+    else
+    {
+        hw_count = 1;
+    }
+    printf("compositor: buffers allocated (%d scanout %s)\n",
+           hw_count, hw_count > 1 ? "halves" : "half");
 
     // First frame paints the whole screen; every later frame is clipped to
     // the accumulated damage rectangle.

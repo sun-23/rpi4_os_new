@@ -125,7 +125,7 @@ commits that 640x400 surface. The compositor:
 - copies only the Doom window rectangle to the framebuffer
 - flushes only that rectangle with `SYS_fb_flush`
 
-Do not call `fb_flush` for the full 1920x1080 screen from Doom. The
+Do not call `fb_flush` for the full framebuffer from Doom. The
 compositor already handles damage tracking.
 
 The window is created by `wl_create_surface(&surface, 1, 640, 400, "DOOM")`

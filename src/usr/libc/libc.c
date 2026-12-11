@@ -45,8 +45,25 @@ void *memcpy(void *dst, const void *src, usize n)
 {
     u8 *d = (u8 *)dst;
     const u8 *s = (const u8 *)src;
-    for (usize i = 0; i < n; i++)
-        d[i] = s[i];
+    if ((((u64)d ^ (u64)s) & 7U) == 0)
+    {
+        while (n && ((u64)d & 7U))
+        {
+            *d++ = *s++;
+            n--;
+        }
+        u64 *d64 = (u64 *)d;
+        const u64 *s64 = (const u64 *)s;
+        while (n >= 8)
+        {
+            *d64++ = *s64++;
+            n -= 8;
+        }
+        d = (u8 *)d64;
+        s = (const u8 *)s64;
+    }
+    while (n--)
+        *d++ = *s++;
     return dst;
 }
 
@@ -70,8 +87,22 @@ void *memmove(void *dst, const void *src, usize n)
 void *memset(void *dst, int c, usize n)
 {
     u8 *d = (u8 *)dst;
-    for (usize i = 0; i < n; i++)
-        d[i] = (u8)c;
+    u8 val = (u8)c;
+    while (n && ((u64)d & 7U))
+    {
+        *d++ = val;
+        n--;
+    }
+    u64 pattern = 0x0101010101010101ULL * (u64)val;
+    u64 *d64 = (u64 *)d;
+    while (n >= 8)
+    {
+        *d64++ = pattern;
+        n -= 8;
+    }
+    d = (u8 *)d64;
+    while (n--)
+        *d++ = val;
     return dst;
 }
 

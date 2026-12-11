@@ -134,12 +134,14 @@ void DG_DrawFrame(void)
     }
 
     // Doom writes 0x00RRGGBB pixels; the compositor expects opaque ARGB.
+    // Process two pixels per 64-bit word; the mask sets the alpha byte of
+    // both pixels on little-endian AArch64.
     for (int y = 0; y < DOOM_H; y++)
     {
-        const uint32_t *src = DG_ScreenBuffer + (usize)y * DOOM_W;
-        uint32_t *dst = surface.pixels + (usize)y * DOOM_W;
-        for (int x = 0; x < DOOM_W; x++)
-            dst[x] = src[x] | 0xFF000000u;
+        const uint64_t *src = (const uint64_t *)(DG_ScreenBuffer + (usize)y * DOOM_W);
+        uint64_t *dst = (uint64_t *)(surface.pixels + (usize)y * DOOM_W);
+        for (int x = 0; x < DOOM_W / 2; x++)
+            dst[x] = src[x] | 0xFF000000FF000000ULL;
     }
 
     wl_commit(&surface, 0, 0, DOOM_W, DOOM_H);

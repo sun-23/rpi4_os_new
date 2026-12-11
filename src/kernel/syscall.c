@@ -702,6 +702,10 @@ static i64 sys_mmap(Trapframe *tf)
     if (mappages(p->pagetable, va, map_len, pa, PTE_USER_RW) < 0)
         return -1;
 
+    // A new framebuffer client expects the first half to be visible; the
+    // compositor keeps both halves identical when it page-flips.
+    fb_reset_offset();
+
     arch_tlbi_vmalle1is();
     return (i64)va;
 }
@@ -730,6 +734,14 @@ static i64 sys_fb_flush(Trapframe *tf)
 
     fb_flush_rect((u32)x, (u32)y, (u32)w, (u32)h);
     return 0;
+}
+
+// SYS_fb_flip(): switch scanout between the two halves of the double-height
+// virtual framebuffer via the VideoCore SET_VIRT_OFFSET mailbox tag.
+static i64 sys_fb_flip(Trapframe *tf)
+{
+    (void)tf;
+    return fb_flip() ? 0 : -1;
 }
 
 void handle_sync_c(Trapframe *tf)
@@ -852,6 +864,9 @@ void handle_sync_c(Trapframe *tf)
             break;
         case SYS_fb_flush:
             ret = sys_fb_flush(tf);
+            break;
+        case SYS_fb_flip:
+            ret = sys_fb_flip(tf);
             break;
         case SYS_yield:
             yield();

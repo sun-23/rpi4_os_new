@@ -51,6 +51,7 @@ typedef unsigned long usize;
 #define SYS_fb_flush 405
 #define SYS_yield 406
 #define SYS_lseek 407
+#define SYS_fb_flip 413
 
 #define SEEK_SET 0
 #define SEEK_CUR 1
@@ -105,6 +106,7 @@ typedef struct
 int fb_info(FbInfo *info);
 void *mmap(void *addr, usize length, int prot, int flags, int fd, u64 offset);
 int fb_flush(int x, int y, int w, int h);
+int fb_flip(void);
 void yield(void);
 i64 lseek(int fd, i64 offset, int whence);
 

@@ -57,6 +57,11 @@ int fb_flush(int x, int y, int w, int h)
     return (int)syscall6(SYS_fb_flush, (u64)x, (u64)y, (u64)w, (u64)h, 0, 0);
 }
 
+int fb_flip(void)
+{
+    return (int)syscall1(SYS_fb_flip, 0);
+}
+
 void yield(void)
 {
     syscall3(SYS_yield, 0, 0, 0);

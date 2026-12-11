@@ -125,11 +125,51 @@ Damage is added at the event source:
 * cursor movement damages only the cursor rectangle.
 
 `compositor_commit()` copies and flushes `dirty` and `cursor_dirty`
-independently. A terminal update therefore repaints the terminal window, not
-the full 1920×1080 screen, and cursor movement does not inflate the scene
-damage rectangle.
+independently. Scene rendering itself is clipped to `dirty` as well, so a
+terminal update repaints that window instead of filling and redrawing the
+whole framebuffer. Row copies in `commit_rect()` and `draw_surface_window()`
+use `memcpy()` instead of per-pixel loops. A terminal update therefore
+touches only its damaged rectangle, and cursor movement does not inflate the
+scene damage rectangle.
 
-### 4.3 Idle behavior
+The default framebuffer is now **1280×720** rather than 1920×1080. That cuts
+the compositor backbuffer, initial fill, scanout cache flushes, and per-frame
+copy work by about 2.25×. Doom's 640×400 surface and the terminal still fit.
+
+### 4.3 Resolution and `config.txt`
+
+`fb_init(1280, 720, 32)` requests a 720p framebuffer through the VideoCore
+mailbox. The matching `config.txt` settings are:
+
+```ini
+gpu_mem=128
+disable_overscan=1
+hdmi_group=1
+hdmi_mode=4          # CEA 720p60
+framebuffer_width=1280
+framebuffer_height=720
+framebuffer_depth=32
+```
+
+`gpu_mem` gives VideoCore enough memory for the framebuffer and display
+pipeline; it does not accelerate CPU composition. The framebuffer allocation
+is still the firmware mailbox buffer. `hdmi_mode=4` is a common 720p60 mode;
+change it if the display requires another mode.
+
+### 4.4 GPU acceleration notes
+
+The Linux DRM/KMS `vc4` and V3D documentation describes Linux kernel drivers.
+This OS does not use DRM/KMS or the Linux firmware drivers; it draws into the
+VideoCore firmware framebuffer from the CPU. Adding `dtoverlay=vc4-kms-v3d`
+to `config.txt` is a Linux-only path and does not accelerate this kernel.
+
+Real GPU acceleration would require a bare-metal VC4/V3D command-submission
+driver (render targets, shaders, fences, cache management) plus a compositor
+that uses GPU surfaces. That is a much larger project than the current damage
+tracking and 720p tuning. For now, the practical improvements are lower
+resolution, clipped damage rendering, row `memcpy()`, and the no-FP Doom build.
+
+### 4.5 Idle behavior
 
 The compositor calls `yield()` (`SYS_yield = 406`) when there is no repaint,
 mouse movement, or client request, instead of spinning at 100% CPU. Blocking
@@ -146,7 +186,7 @@ QEMU (`-M raspi4b`, `qemu-xhci`, `usb-kbd`, `usb-mouse`) results:
 * A rapid burst of 25 mouse press/release pairs does not freeze the pointer or
   the interrupt endpoint.
 * Keyboard input (`ls`) still reaches the shell after the click burst.
-* `Ctrl+S` produces a valid `SCREEN.BMP` (6,220,854 bytes, 1920×1080×24) with
+* `Ctrl+S` produces a valid `SCREEN.BMP` (2,764,854 bytes, 1280×720×24) with
   coherent panel/wallpaper pixels, no cross-linked FAT clusters, and no panic.
 * QEMU's emulated SDHCI reports `adma2=off`, so the PIO fallback is what QEMU
   exercises. Physical Pi 4 EMMC2 should report `adma2=on`.

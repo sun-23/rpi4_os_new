@@ -30,6 +30,7 @@
 #define SYS_procinfo 410
 #define SYS_chdir 411
 #define SYS_getcwd 412
+#define SYS_fb_flip 413
 
 typedef struct
 {

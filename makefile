@@ -4,6 +4,13 @@ CROSS   ?= $(shell command -v aarch64-elf-gcc >/dev/null 2>&1 && echo aarch64-el
 ####### qemu 11.2.0-rc0 (or later) is required for the raspi4b machine model xhci support
 QEMU := $(CURDIR)/tools/qemu/bin/qemu-system-aarch64
 
+# On hosts without memfd (macOS) QEMU backs the guest framebuffer's shareable
+# display surface with a temp file under $TMPDIR. If the inherited TMPDIR is
+# stale (e.g. points at a per-boot dir that no longer exists) QEMU aborts with
+# "failed to allocate shared memory: No such file or directory". Run QEMU with
+# a temp directory this makefile creates so the fallback always succeeds.
+QEMU_TMPDIR := $(CURDIR)/build/tmp
+
 CC      := $(CROSS)gcc
 AS      := $(CROSS)as
 LD      := $(CROSS)ld
@@ -58,8 +65,9 @@ TARGET_ELF := $(BUILD_DIR)/kernel8.elf
 TARGET_IMG := $(BUILD_DIR)/kernel8.img
 TARGET_ASM := $(BUILD_DIR)/kernel8.asm
 SD_IMG     := $(BUILD_DIR)/sd.img
+SD_IMAGE_BYTES := 67108864
 
-.PHONY: all kernel user doom clean run run-usb-audio run-gdb disasm
+.PHONY: all kernel user doom clean run run-usb-audio run-gdb disasm sd-check
 
 all: kernel
 
@@ -124,17 +132,28 @@ endif
 # present, DOOM.ELF + DOOM1.WAD.
 $(SD_IMG): $(SD_FILES) tools/mkfs_fat32.py
 	python3 tools/mkfs_fat32.py $@ $(SD_FILES)
+	@test "$$(wc -c < $@)" -eq $(SD_IMAGE_BYTES) || \
+		{ echo "mkfs_fat32: $@ is not $(SD_IMAGE_BYTES) bytes"; rm -f $@; exit 1; }
 
 disasm: $(TARGET_ELF)
 	$(OBJDUMP) -d -S $< > $(TARGET_ASM)
 
 sd: $(SD_IMG)
 
+# A truncated sd.img (interrupted mkfs, disk full) is worse than none: make
+# would treat it as up to date and QEMU would boot an image with no FAT. Drop
+# anything that is not the full image so the sd target rebuilds it.
+sd-check:
+	@test "$$(wc -c < $(SD_IMG) 2>/dev/null || echo 0)" -eq $(SD_IMAGE_BYTES) || rm -f $(SD_IMG)
+
+$(QEMU_TMPDIR):
+	@mkdir -p $@
+
 # Emulate Raspberry Pi 4B in QEMU (requires QEMU 11.0+ for raspi4b machine xhci support)
 # Run make run, execute testfat inside sh, quit QEMU, and then launch QEMU again without rebuilding sd.img
-run: $(TARGET_IMG)
+run: $(TARGET_IMG) $(QEMU_TMPDIR) sd-check
 	@test -f $(SD_IMG) || $(MAKE) sd
-	$(QEMU) -M raspi4b -cpu cortex-a72 -m 2G -smp 4 \
+	env TMPDIR=$(QEMU_TMPDIR) $(QEMU) -M raspi4b -cpu cortex-a72 -m 2G -smp 4 \
 		-kernel $(TARGET_IMG) \
 		-dtb bcm2711-rpi-4-b.dtb \
 		-drive file=$(SD_IMG),if=sd,format=raw \
@@ -146,9 +165,9 @@ run: $(TARGET_IMG)
 # -audiodev $(QEMU_AUDIODEV),id=snd0 \
 # -audiodev wav,id=snd0,path=$(CURDIR)/usb-test.wav \
 # Same as `make run`, plus QEMU's USB Audio Class 1.0 device.
-run-usb-audio: $(TARGET_IMG)
+run-usb-audio: $(TARGET_IMG) $(QEMU_TMPDIR) sd-check
 	@test -f $(SD_IMG) || $(MAKE) sd
-	$(QEMU) -M raspi4b -cpu cortex-a72 -m 2G -smp 4 \
+	env TMPDIR=$(QEMU_TMPDIR) $(QEMU) -M raspi4b -cpu cortex-a72 -m 2G -smp 4 \
 		-kernel $(TARGET_IMG) \
 		-dtb bcm2711-rpi-4-b.dtb \
 		-drive file=$(SD_IMG),if=sd,format=raw \
@@ -167,8 +186,9 @@ run-usb-audio: $(TARGET_IMG)
 #		-device usb-mouse,bus=xhci.0 \
 
 # Run QEMU paused at _start for GDB attachment (`target remote :1234`)
-run-gdb: $(TARGET_ELF) $(TARGET_IMG)
-	$(QEMU) -M raspi4b -cpu cortex-a72 -m 2G -smp 4 \
+run-gdb: $(TARGET_ELF) $(TARGET_IMG) $(QEMU_TMPDIR) sd-check
+	@test -f $(SD_IMG) || $(MAKE) sd
+	env TMPDIR=$(QEMU_TMPDIR) $(QEMU) -M raspi4b -cpu cortex-a72 -m 2G -smp 4 \
 		-kernel $(TARGET_IMG) \
 		-drive file=$(SD_IMG),if=sd,format=raw \
 		-dtb bcm2711-rpi-4-b.dtb \

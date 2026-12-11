@@ -140,8 +140,21 @@ def build_sd_image(out_path: str, input_files: list[str]) -> None:
     img[root_off : root_off + len(root_dir_entries)] = root_dir_entries
 
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-    with open(out_path, "wb") as out:
-        out.write(img)
+    # Write to a temporary file and rename into place so an interrupted or
+    # out-of-space run cannot leave a truncated image that make later reuses.
+    tmp_path = out_path + ".tmp"
+    try:
+        with open(tmp_path, "wb") as out:
+            out.write(img)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except FileNotFoundError:
+            pass
+        raise
 
     print(f"mkfs_fat32: created {out_path} ({TOTAL_SIZE_MB} MB) with {len(input_files)} file(s)")
 
