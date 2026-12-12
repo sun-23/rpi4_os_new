@@ -32,6 +32,7 @@
 #define USBSTS_HCH (1U << 0)
 #define USBSTS_EINT (1U << 3)
 #define USBSTS_CNR (1U << 11)
+#define USBSTS_HCE (1U << 12)
 
 // PORTSC Bits
 #define PORTSC_CCS (1U << 0)
@@ -58,6 +59,7 @@
 #define TRB_TYPE_ENABLE_SLOT 9U
 #define TRB_TYPE_ADDRESS_DEV 11U
 #define TRB_TYPE_CONFIG_EP 12U
+#define TRB_TYPE_NO_OP_CMD 23U
 #define TRB_TYPE_TRANSFER_EVT 32U
 #define TRB_TYPE_CMD_COMP_EVT 33U
 #define TRB_TYPE_PORT_CHG_EVT 34U
@@ -137,9 +139,143 @@ static inline void device_put_u64(u64 addr, u64 val)
     *(volatile u64 *)addr = val;
     arch_dsb_sy();
 }
+// 64-bit xHCI registers must be written with 32-bit accesses, upper dword
+// first, then the lower dword (xHCI spec 5.4.1.2). The VL805 does not handle
+// a single 64-bit store correctly: the upper-dword write clobbers the lower
+// one, which left the command ring pointer at 0 and no command ever ran.
+static inline void xhci_write64(u64 addr, u64 val)
+{
+    device_put_u32(addr + 4, (u32)(val >> 32));
+    device_put_u32(addr, (u32)val);
+}
+
+static inline u64 xhci_read64(u64 addr)
+{
+    u32 lo = device_get_u32(addr);
+    u32 hi = device_get_u32(addr + 4);
+    return ((u64)hi << 32) | lo;
+}
+
+// Program the Command Ring Control Register. The lower dword carries the
+// ring pointer (bits 63:6) and the Run/Stop bit, the upper dword the address
+// above 32 bits. The xHCI spec says to write the upper dword first for 32-bit
+// accesses. The sequence below is low, high, low:
+//  - the VL805 drops the pointer if the upper dword is written last,
+//  - QEMU latches the ring on the upper-dword write from the current lower
+//    dword,
+// so the repeated lower write satisfies both.
+static void xhci_set_cmd_ring(u64 ring_pa)
+{
+    u64 crcr = ring_pa | 1ULL;
+    device_put_u32(xhci.op_base + XHCI_OP_CRCR, (u32)crcr);
+    device_put_u32(xhci.op_base + XHCI_OP_CRCR + 4, (u32)(crcr >> 32));
+    device_put_u32(xhci.op_base + XHCI_OP_CRCR, (u32)crcr);
+}
+
+static void xhci_dump64(const char *name, u64 addr)
+{
+    u32 lo = device_get_u32(addr);
+    u32 hi = device_get_u32(addr + 4);
+    kprintf("%s hi=0x%x lo=0x%x", name, hi, lo);
+}
+
+// Print the page-table entry of a DMA buffer, so a real-hardware log shows
+// whether the buffer is really mapped Normal Non-cacheable (AttrIndx 1).
+static void xhci_dump_pte(const char *name, void *va)
+{
+    u64 ttbr1;
+    asm volatile("mrs %0, ttbr1_el1" : "=r"(ttbr1));
+    pagetable_t pt = (pagetable_t)P2V(ttbr1 & 0x0000FFFFFFFFF000ULL);
+    u64 *pte = walk(pt, (u64)va, false);
+    u64 val = pte ? *pte : 0;
+    u64 attr = (val >> 2) & 0x7ULL;
+    kprintf("xhci: %s pte=0x%llx attr_idx=%llu%s\n", name,
+            (unsigned long long)val, (unsigned long long)attr,
+            attr == 1 ? " (non-cacheable)" : " (NOT non-cacheable)");
+}
 
 // Forward hook into Stage 3 HID report decoder
 extern void usbhid_handle_report(UsbHidDevice *dev, const u8 *data, u32 len);
+
+// ---------------------------------------------------------------------------
+// DMA cache maintenance
+//
+// The xHCI rings, contexts and buffers come from xhci_dma_alloc(), which is meant
+// to be mapped Normal Non-cacheable. On a real Pi 4 the CPU can still hold
+// cache lines for them, so every hand-off to or from the controller is fenced
+// explicitly. These operations are no-ops if the mapping really is
+// non-cacheable, so they are safe in both cases (QEMU has no cache model).
+// ---------------------------------------------------------------------------
+static u64 xhci_cache_line(void)
+{
+    u64 ctr;
+    asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    return 4ULL << ((ctr >> 16) & 0xF);
+}
+
+// Push CPU writes out to the point of coherency (device will read).
+static void dma_clean(const void *buf, u32 bytes)
+{
+    u64 line = xhci_cache_line();
+    u64 start = (u64)buf & ~(line - 1);
+    u64 end = (u64)buf + bytes;
+
+    for (u64 p = start; p < end; p += line)
+        asm volatile("dc cvac, %0" : : "r"(p) : "memory");
+    arch_dsb_sy();
+}
+
+// Discard stale lines before the CPU reads what the device wrote.
+static void dma_invalidate(const void *buf, u32 bytes)
+{
+    u64 line = xhci_cache_line();
+    u64 start = (u64)buf & ~(line - 1);
+    u64 end = (u64)buf + bytes;
+
+    for (u64 p = start; p < end; p += line)
+        asm volatile("dc ivac, %0" : : "r"(p) : "memory");
+    arch_dsb_sy();
+}
+
+// Drop dirty/stale lines and hand the buffer to the device.
+static void dma_clean_invalidate(const void *buf, u32 bytes)
+{
+    u64 line = xhci_cache_line();
+    u64 start = (u64)buf & ~(line - 1);
+    u64 end = (u64)buf + bytes;
+
+    for (u64 p = start; p < end; p += line)
+        asm volatile("dc civac, %0" : : "r"(p) : "memory");
+    arch_dsb_sy();
+}
+
+// ---------------------------------------------------------------------------
+// xHCI DMA pool
+//
+// Like Circle's coherent memory region, all xHCI rings, contexts and buffers
+// live at a low physical address inside the kernel image, not in the heap.
+// The PCIe inbound window has to cover this memory for the controller's DMA.
+// ---------------------------------------------------------------------------
+#define XHCI_DMA_POOL_PAGES 128
+static u8 xhci_dma_pool[XHCI_DMA_POOL_PAGES * PGSIZE]
+    __attribute__((section(".dma_low"), aligned(PGSIZE)));
+static u32 xhci_dma_used;
+
+static void *xhci_dma_alloc(u32 npages)
+{
+    if (npages == 0 || xhci_dma_used + npages > XHCI_DMA_POOL_PAGES)
+        return NULL;
+
+    u8 *p = &xhci_dma_pool[(usize)xhci_dma_used * PGSIZE];
+    xhci_dma_used += npages;
+    for (usize i = 0; i < (usize)npages * PGSIZE; i++)
+        p[i] = 0;
+
+    // Drop the zero lines from the cache (the device owns the buffer next).
+    dma_clean_invalidate(p, npages * PGSIZE);
+
+    return p;
+}
 
 static void delay_ms(u32 ms)
 {
@@ -154,6 +290,8 @@ static inline void ring_doorbell(u32 slot, u32 target)
 {
     arch_dsb_sy();
     device_put_u32(xhci.db_base + (u64)slot * 4ULL, target);
+    // Flush the posted write (the doorbell register reads back as zero).
+    (void)device_get_u32(xhci.db_base + (u64)slot * 4ULL);
 }
 
 static void xhci_handoff_bios(u32 hccparams1)
@@ -236,6 +374,7 @@ static void ring_enqueue(XhciTrb *ring, u32 *enq, u8 *ccs, u64 param, u32 status
     ring[idx].status = status;
     arch_dsb_sy();
     ring[idx].control = (ctrl & ~TRB_CYCLE) | (*ccs ? TRB_CYCLE : 0);
+    dma_clean(&ring[idx], sizeof(XhciTrb));
 
     idx++;
     if (idx == XHCI_RING_TRBS - 1)
@@ -246,6 +385,7 @@ static void ring_enqueue(XhciTrb *ring, u32 *enq, u8 *ccs, u64 param, u32 status
         ring[idx].status = 0;
         arch_dsb_sy();
         ring[idx].control = link_ctrl;
+        dma_clean(&ring[idx], sizeof(XhciTrb));
         idx = 0;
         *ccs ^= 1;
     }
@@ -279,6 +419,9 @@ static void xhci_handle_hid_transfer(UsbHidDevice *dev, u32 status)
     u32 xfer_len = dev->intr_mps ? dev->intr_mps : 8;
     u32 rem = status & 0xFFFFFFU;
     u32 actual_len = (xfer_len >= rem) ? (xfer_len - rem) : xfer_len;
+
+    // The controller wrote the report: drop stale CPU lines before decoding.
+    dma_invalidate(dev->intr_buf, xfer_len);
     usbhid_handle_report(dev, dev->intr_buf, actual_len);
 
     // Re-arm next Interrupt IN transfer
@@ -292,6 +435,7 @@ static void xhci_audio_submit_packet(UsbHidDevice *dev, u32 idx)
 {
     u8 *pkt = dev->intr_buf + idx * dev->audio_packet_size;
     usb_audio_fill_packet(pkt, dev->audio_packet_size);
+    dma_clean(pkt, dev->audio_packet_size);
     ring_enqueue(dev->intr_ring, &dev->intr_enq, &dev->intr_ccs,
                  V2P((u64)pkt), dev->audio_packet_size,
                  TRB_TYPE(TRB_TYPE_NORMAL) | TRB_SIA | TRB_IOC);
@@ -393,6 +537,7 @@ static bool xhci_wait_event(u8 expected_type, u8 expected_slot, u8 *out_slot, u8
     {
         arch_dsb_sy();
         XhciTrb *ev = &xhci.evt_ring[xhci.evt_deq];
+        dma_invalidate(ev, sizeof(XhciTrb));
         u32 ctrl = ev->control;
         if ((ctrl & TRB_CYCLE) == xhci.evt_ccs)
         {
@@ -410,7 +555,7 @@ static bool xhci_wait_event(u8 expected_type, u8 expected_slot, u8 *out_slot, u8
 
             // Advance Event Ring Dequeue Pointer (ERDP) & clear EHB (bit 3)
             u64 deq_pa = V2P((u64)&xhci.evt_ring[xhci.evt_deq]);
-            device_put_u64(ir0 + 0x18UL, deq_pa | (1ULL << 3));
+            xhci_write64(ir0 + 0x18UL, deq_pa | (1ULL << 3));
 
             if (type == TRB_TYPE_PORT_CHG_EVT)
             {
@@ -445,9 +590,79 @@ static bool xhci_wait_event(u8 expected_type, u8 expected_slot, u8 *out_slot, u8
 
 static bool xhci_send_cmd(u64 param, u32 status, u32 ctrl, u8 *out_slot, u8 *out_cc)
 {
+    // Commands that carry an Input Context let the controller read it.
+    if (param != 0)
+        dma_clean((const void *)P2V(param), PGSIZE);
+
     ring_enqueue(xhci.cmd_ring, &xhci.cmd_enq, &xhci.cmd_ccs, param, status, ctrl);
     ring_doorbell(0, 0);
     return xhci_wait_event(TRB_TYPE_CMD_COMP_EVT, 0, out_slot, out_cc, 500);
+}
+
+// Diagnostic: try to get the controller to consume a single No-Op command
+// using several ways to program CRCR. Returns true as soon as one works.
+static bool xhci_cmd_probe(u8 variant)
+{
+    u64 pa = V2P((u64)xhci.cmd_ring);
+    u32 lo = (u32)(pa | 1ULL);
+    u32 hi = (u32)(pa >> 32);
+
+    // Keep a single No-Op TRB at index 0 and always point the ring at it.
+    xhci.cmd_ring[0].param = 0;
+    xhci.cmd_ring[0].status = 0;
+    arch_dsb_sy();
+    xhci.cmd_ring[0].control = TRB_TYPE(TRB_TYPE_NO_OP_CMD) | TRB_CYCLE;
+    dma_clean(&xhci.cmd_ring[0], sizeof(XhciTrb));
+
+    switch (variant)
+    {
+    case 0: // low, high, low
+        device_put_u32(xhci.op_base + XHCI_OP_CRCR, lo);
+        device_put_u32(xhci.op_base + XHCI_OP_CRCR + 4, hi);
+        device_put_u32(xhci.op_base + XHCI_OP_CRCR, lo);
+        break;
+    case 1: // high, low (spec order)
+        device_put_u32(xhci.op_base + XHCI_OP_CRCR + 4, hi);
+        device_put_u32(xhci.op_base + XHCI_OP_CRCR, lo);
+        break;
+    case 2: // low only
+        device_put_u32(xhci.op_base + XHCI_OP_CRCR, lo);
+        break;
+    case 3: // stop the ring first, then low, high, low
+        device_put_u32(xhci.op_base + XHCI_OP_CRCR,
+                       device_get_u32(xhci.op_base + XHCI_OP_CRCR) | 2U);
+        for (int w = 0; w < 100; w++)
+        {
+            if (!(device_get_u32(xhci.op_base + XHCI_OP_CRCR) & 8U))
+                break;
+            delay_ms(1);
+        }
+        device_put_u32(xhci.op_base + XHCI_OP_CRCR, lo);
+        device_put_u32(xhci.op_base + XHCI_OP_CRCR + 4, hi);
+        device_put_u32(xhci.op_base + XHCI_OP_CRCR, lo);
+        break;
+    default: // make sure the controller runs, then low, high, low
+        device_put_u32(xhci.op_base + XHCI_OP_USBCMD, USBCMD_RS | USBCMD_INTE);
+        delay_ms(5);
+        device_put_u32(xhci.op_base + XHCI_OP_CRCR, lo);
+        device_put_u32(xhci.op_base + XHCI_OP_CRCR + 4, hi);
+        device_put_u32(xhci.op_base + XHCI_OP_CRCR, lo);
+        break;
+    }
+
+    ring_doorbell(0, 0);
+    u8 cc = 0;
+    bool ok = xhci_wait_event(TRB_TYPE_CMD_COMP_EVT, 0, NULL, &cc, 100);
+
+    u32 db = device_get_u32(xhci.db_base);
+    kprintf("xhci: cmd probe %u %s (cc=%u, evt=0x%x, db=0x%x, ", variant,
+            ok ? "ok" : "FAILED", cc, xhci.evt_ring[0].control, db);
+    xhci_dump64("CRCR", xhci.op_base + XHCI_OP_CRCR);
+    kprintf(")\n");
+
+    if (ok)
+        xhci.cmd_enq = 1; // the controller consumed TRB 0
+    return ok;
 }
 
 static bool xhci_control_xfer(UsbHidDevice *dev, u8 bmReqType, u8 bReq, u16 wVal, u16 wIdx, u16 wLen, void *data_dma)
@@ -460,6 +675,15 @@ static bool xhci_control_xfer(UsbHidDevice *dev, u8 bmReqType, u8 bReq, u16 wVal
 
     bool dir_in = (bmReqType & 0x80U) != 0;
     u32 trt = (wLen == 0) ? TRB_TRT_NO_DATA : (dir_in ? TRB_TRT_IN : (2U << 16));
+
+    // Make the data buffer coherent with the controller before the transfer.
+    if (wLen > 0 && data_dma)
+    {
+        if (dir_in)
+            dma_clean_invalidate(data_dma, wLen);
+        else
+            dma_clean(data_dma, wLen);
+    }
 
     ring_enqueue(dev->ep0_ring, &dev->ep0_enq, &dev->ep0_ccs,
                  setup_pkt, 8, TRB_TYPE(TRB_TYPE_SETUP) | TRB_IDT | trt);
@@ -478,7 +702,14 @@ static bool xhci_control_xfer(UsbHidDevice *dev, u8 bmReqType, u8 bReq, u16 wVal
 
     ring_doorbell(dev->slot_id, 1); // DCI 1 = EP0
     u8 cc = 0;
-    return xhci_wait_event(TRB_TYPE_TRANSFER_EVT, dev->slot_id, NULL, &cc, 500);
+    bool ok = xhci_wait_event(TRB_TYPE_TRANSFER_EVT, dev->slot_id, NULL, &cc, 500);
+
+    // Drop any stale line the CPU may have cached while the device wrote the
+    // IN data, so the caller reads what the controller actually transferred.
+    if (ok && wLen > 0 && data_dma && dir_in)
+        dma_invalidate(data_dma, wLen);
+
+    return ok;
 }
 
 static u16 default_ep0_mps(u8 speed)
@@ -795,6 +1026,8 @@ static bool xhci_set_ep0_mps(UsbHidDevice *dev, u16 mps)
     if (!in_ctx || !out_ctx)
         return false;
 
+    // The controller owns the output context: drop any stale CPU line first.
+    dma_invalidate(out_ctx, PGSIZE);
     zero_page(in_ctx);
 
     usize copy = (usize)xhci.ctx_size * 31U;
@@ -847,6 +1080,7 @@ static void xhci_setup_hub(UsbHidDevice *hub, u8 slot_id, u8 port_idx,
     if (!in_ctx || !out_ctx)
         return;
 
+    dma_invalidate(out_ctx, PGSIZE);
     zero_page(in_ctx);
     usize copy = (usize)xhci.ctx_size * 31U;
     if (copy > PGSIZE - xhci.ctx_size)
@@ -995,16 +1229,31 @@ static void xhci_enumerate_device(u8 port_idx, u8 speed, u32 route,
                                   u8 tier)
 {
     u8 slot_id = 0, cc = 0;
-    if (!xhci_send_cmd(0, 0, TRB_TYPE(TRB_TYPE_ENABLE_SLOT), &slot_id, &cc) ||
-        slot_id == 0 || slot_id > XHCI_MAX_SLOTS)
+    bool slot_ok = false;
+    for (int attempt = 0; attempt < 3 && !slot_ok; attempt++)
     {
-        kprintf("xhci: Enable Slot failed on port %u (cc=%u)\n", port_idx + 1, cc);
+        slot_id = 0;
+        slot_ok = xhci_send_cmd(0, 0, TRB_TYPE(TRB_TYPE_ENABLE_SLOT), &slot_id, &cc);
+        if (!slot_ok)
+        {
+            kprintf("xhci: Enable Slot failed on port %u (attempt %d, cc=%u, USBSTS=0x%x)\n",
+                    port_idx + 1, attempt + 1, cc,
+                    device_get_u32(xhci.op_base + XHCI_OP_USBSTS));
+            kprintf("xhci: evt ring: ctl=%x %x %x %x (ccs=%u deq=%u)\n",
+                    xhci.evt_ring[0].control, xhci.evt_ring[1].control,
+                    xhci.evt_ring[2].control, xhci.evt_ring[3].control,
+                    xhci.evt_ccs, xhci.evt_deq);
+            delay_ms(10);
+        }
+    }
+    if (!slot_ok || slot_id == 0 || slot_id > XHCI_MAX_SLOTS)
+    {
         return;
     }
 
     if (!xhci.dev_ctx[slot_id])
     {
-        xhci.dev_ctx[slot_id] = kalloc_dma(1);
+        xhci.dev_ctx[slot_id] = xhci_dma_alloc(1);
         if (!xhci.dev_ctx[slot_id])
             return;
     }
@@ -1012,9 +1261,9 @@ static void xhci_enumerate_device(u8 port_idx, u8 speed, u32 route,
         zero_page(xhci.dev_ctx[slot_id]);
 
     UsbHidDevice *dev = &xhci.hid_devs[slot_id - 1];
-    XhciTrb *ep0_ring = dev->ep0_ring ? dev->ep0_ring : (XhciTrb *)kalloc_dma(1);
-    XhciTrb *intr_ring = dev->intr_ring ? dev->intr_ring : (XhciTrb *)kalloc_dma(1);
-    u8 *intr_buf = dev->intr_buf ? dev->intr_buf : (u8 *)kalloc_dma(1);
+    XhciTrb *ep0_ring = dev->ep0_ring ? dev->ep0_ring : (XhciTrb *)xhci_dma_alloc(1);
+    XhciTrb *intr_ring = dev->intr_ring ? dev->intr_ring : (XhciTrb *)xhci_dma_alloc(1);
+    u8 *intr_buf = dev->intr_buf ? dev->intr_buf : (u8 *)xhci_dma_alloc(1);
     if (!ep0_ring || !intr_ring || !intr_buf || !xhci.in_ctx_buf || !xhci.desc_buf)
         return;
 
@@ -1057,6 +1306,7 @@ static void xhci_enumerate_device(u8 port_idx, u8 speed, u32 route,
     u8 *desc = xhci.desc_buf;
 
     xhci.dcbaa[slot_id] = V2P((u64)out_ctx);
+    dma_clean(&xhci.dcbaa[slot_id], sizeof(u64));
     arch_dsb_sy();
 
     u32 *icc = (u32 *)in_ctx;
@@ -1249,12 +1499,139 @@ static void xhci_enumerate_device(u8 port_idx, u8 speed, u32 route,
             route ? (tt_slot ? " behind-hub via TT" : " behind-hub") : "");
 
     u32 xfer_len = dev->intr_mps ? dev->intr_mps : 8;
+    // The device owns the buffer: drop the zero lines the allocator cached.
+    dma_clean_invalidate(dev->intr_buf, xfer_len);
     ring_enqueue(dev->intr_ring, &dev->intr_enq, &dev->intr_ccs,
                  V2P((u64)dev->intr_buf), xfer_len,
                  TRB_TYPE(TRB_TYPE_NORMAL) | TRB_ISP | TRB_IOC);
     ring_doorbell(dev->slot_id, dev->intr_ep_num);
 }
 
+
+static void xhci_dump_state(const char *when)
+{
+    u64 ir0 = xhci.rt_base + 0x20UL;
+    kprintf("xhci: %s USBCMD=0x%x USBSTS=0x%x CONFIG=0x%x", when,
+            device_get_u32(xhci.op_base + XHCI_OP_USBCMD),
+            device_get_u32(xhci.op_base + XHCI_OP_USBSTS),
+            device_get_u32(xhci.op_base + XHCI_OP_CONFIG));
+    xhci_dump64(" CRCR", xhci.op_base + XHCI_OP_CRCR);
+    xhci_dump64(" DCBAAP", xhci.op_base + XHCI_OP_DCBAAP);
+    xhci_dump64(" ERSTBA", ir0 + 0x10UL);
+    xhci_dump64(" ERDP", ir0 + 0x18UL);
+    kprintf("\n");
+}
+
+// Diagnostic: a port reset must make the controller write a Port Status
+// Change Event. Point the event ring at a buffer inside the kernel image (low
+// physical address) and check whether the event lands there. If it does, but
+// never in the heap-allocated ring, the PCIe inbound window does not cover the
+// heap.
+static u8 low_evt_probe_buf[3 * PGSIZE]
+    __attribute__((section(".dma_low"), aligned(PGSIZE)));
+static int dbg_noop = -1;
+static int dbg_port_probe = -1;
+static int dbg_cmd_probe = -1;
+
+static void xhci_low_event_probe(void)
+{
+    XhciTrb *cmd = (XhciTrb *)low_evt_probe_buf;
+    XhciTrb *evt = (XhciTrb *)(low_evt_probe_buf + PGSIZE);
+    XhciErstEntry *erst = (XhciErstEntry *)(low_evt_probe_buf + 2 * PGSIZE);
+
+    zero_page(cmd);
+    zero_page(evt);
+    zero_page(erst);
+    dma_clean_invalidate(low_evt_probe_buf, sizeof(low_evt_probe_buf));
+
+    erst[0].ring_seg_base = V2P((u64)evt);
+    erst[0].ring_seg_size = XHCI_RING_TRBS;
+    erst[0].rsvd = 0;
+    dma_clean(erst, sizeof(XhciErstEntry));
+
+    u64 ir0 = xhci.rt_base + 0x20UL;
+    device_put_u32(ir0 + 0x08UL, 1);
+    device_put_u64(ir0 + 0x10UL, V2P((u64)erst));
+    device_put_u64(ir0 + 0x18UL, V2P((u64)evt));
+    device_put_u32(ir0 + 0x00UL, (1U << 1) | 1U);
+
+    // Clear all sticky port-change state first. PCD is already set from boot,
+    // and the controller reports a port change only on a 0->1 transition.
+    u32 st = device_get_u32(xhci.op_base + XHCI_OP_USBSTS);
+    device_put_u32(xhci.op_base + XHCI_OP_USBSTS, st | (1U << 4) | (1U << 3));
+    for (u8 p = 0; p < xhci.max_ports; p++)
+    {
+        u32 sc = device_get_u32(xhci.op_base + XHCI_OP_PORTSC(p));
+        device_put_u32(xhci.op_base + XHCI_OP_PORTSC(p),
+                       (sc & PORTSC_PRESERVE_MASK) | PORTSC_W1C_MASK);
+    }
+    delay_ms(5);
+
+    // Force a port status change on root port 0 (USB2 on the Pi 4).
+    u32 sc = device_get_u32(xhci.op_base + XHCI_OP_PORTSC(0));
+    device_put_u32(xhci.op_base + XHCI_OP_PORTSC(0), (sc | PORTSC_PR) & ~PORTSC_PED);
+    for (int w = 0; w < 200; w++)
+    {
+        sc = device_get_u32(xhci.op_base + XHCI_OP_PORTSC(0));
+        if (!(sc & PORTSC_PR))
+            break;
+        delay_ms(1);
+    }
+
+    bool port_evt = false;
+    for (int t = 0; t < 200; t++)
+    {
+        arch_dsb_sy();
+        dma_invalidate(evt, sizeof(XhciTrb));
+        if (evt->control & TRB_CYCLE)
+        {
+            port_evt = true;
+            break;
+        }
+        delay_ms(1);
+    }
+    kprintf("xhci: low-address port-change probe (evt=0x%llx) %s (ctl=0x%x)\n",
+            (unsigned long long)V2P((u64)evt), port_evt ? "ok" : "FAILED",
+            evt->control);
+    dbg_port_probe = port_evt ? 1 : 0;
+
+    // Same test for the command ring: program CRCR to a low ring and run a
+    // No-Op, then look for a command completion event in the low event ring.
+    zero_page(evt);
+    dma_clean_invalidate(evt, PGSIZE);
+    cmd[0].param = 0;
+    cmd[0].status = 0;
+    arch_dsb_sy();
+    cmd[0].control = TRB_TYPE(TRB_TYPE_NO_OP_CMD) | TRB_CYCLE;
+    dma_clean(&cmd[0], sizeof(XhciTrb));
+
+    xhci_set_cmd_ring(V2P((u64)cmd));
+    ring_doorbell(0, 0);
+
+    bool cmd_evt = false;
+    for (int t = 0; t < 200; t++)
+    {
+        arch_dsb_sy();
+        dma_invalidate(evt, sizeof(XhciTrb));
+        if (evt->control & TRB_CYCLE)
+        {
+            cmd_evt = true;
+            break;
+        }
+        delay_ms(1);
+    }
+    kprintf("xhci: low-address command probe (cmd=0x%llx) %s (ctl=0x%x)\n",
+            (unsigned long long)V2P((u64)cmd), cmd_evt ? "ok" : "FAILED",
+            evt->control);
+    dbg_cmd_probe = cmd_evt ? 1 : 0;
+
+    // Restore the heap rings.
+    device_put_u32(ir0 + 0x08UL, 1);
+    device_put_u64(ir0 + 0x10UL, V2P((u64)xhci.erst));
+    device_put_u64(ir0 + 0x18UL, V2P((u64)xhci.evt_ring));
+    device_put_u32(ir0 + 0x00UL, (1U << 1) | 1U);
+    xhci_set_cmd_ring(V2P((u64)xhci.cmd_ring));
+}
 
 bool xhci_init(void)
 {
@@ -1279,8 +1656,9 @@ bool xhci_init(void)
     xhci.max_ports = (hcsparams1 >> 24) & 0xFFU;
     xhci.ctx_size = (hccparams1 & (1U << 2)) ? 64U : 32U;
 
-    kprintf("xhci: max_slots=%u max_ports=%u ctx_size=%u\n",
-            xhci.max_slots, xhci.max_ports, xhci.ctx_size);
+    kprintf("xhci: max_slots=%u max_ports=%u ctx_size=%u dboff=0x%x rtsoff=0x%x\n",
+            xhci.max_slots, xhci.max_ports, xhci.ctx_size, dboff, rtsoff);
+    xhci_dump_state("power-on:");
 
     xhci_handoff_bios(hccparams1);
     xhci_detect_protocols(hccparams1);
@@ -1306,62 +1684,146 @@ bool xhci_init(void)
         delay_ms(1);
     }
 
+    xhci_dump_state("after-reset:");
+
     // Program MaxSlotsEn
     device_put_u32(xhci.op_base + XHCI_OP_CONFIG, xhci.max_slots);
+    kprintf("xhci: post-reset USBCMD=0x%x USBSTS=0x%x hccparams1=0x%x hcsparams2=0x%x\n",
+            device_get_u32(xhci.op_base + XHCI_OP_USBCMD),
+            device_get_u32(xhci.op_base + XHCI_OP_USBSTS),
+            hccparams1, hcsparams2);
 
     // Allocate DCBAA + Scratchpad Buffers (required by VL805!)
-    xhci.dcbaa = (u64 *)kalloc_dma(1);
-    u32 max_sp = ((hcsparams2 >> 21) & 0x1FU) | (((hcsparams2 >> 27) & 0x1FU) << 5);
+    xhci.dcbaa = (u64 *)xhci_dma_alloc(1);
+    // Max Scratchpad Bufs is bits 31:27 on xHCI 1.0 controllers; xHCI 1.1
+    // added a low field at bits 25:21. The VL805 is a 1.0 controller, so use
+    // the high field only there (this is what Circle does).
+    u32 max_sp = (hcsparams2 >> 27) & 0x1FU;
+    if (((cap0 >> 16) & 0xFFFFU) >= 0x110U)
+        max_sp |= ((hcsparams2 >> 21) & 0x1FU) << 5;
     if (max_sp > 0)
     {
         u32 sp_pages = (max_sp * sizeof(u64) + PGSIZE - 1) / PGSIZE;
         if (sp_pages == 0)
             sp_pages = 1;
 
-        u64 *sp_arr = (u64 *)kalloc_dma(sp_pages);
+        u64 *sp_arr = (u64 *)xhci_dma_alloc(sp_pages);
         if (sp_arr)
         {
             for (u32 i = 0; i < max_sp; i++)
             {
-                void *sp_buf = kalloc_dma(1);
+                void *sp_buf = xhci_dma_alloc(1);
                 if (!sp_buf)
                     break;
                 sp_arr[i] = V2P((u64)sp_buf);
             }
             xhci.dcbaa[0] = V2P((u64)sp_arr);
+            dma_clean(sp_arr, max_sp * sizeof(u64));
         }
     }
     device_put_u64(xhci.op_base + XHCI_OP_DCBAAP, V2P((u64)xhci.dcbaa));
+    dma_clean(xhci.dcbaa, PGSIZE);
 
     // Allocate shared scratch Input Context & Descriptor DMA pages
-    xhci.in_ctx_buf = (u8 *)kalloc_dma(1);
-    xhci.desc_buf = (u8 *)kalloc_dma(1);
+    xhci.in_ctx_buf = (u8 *)xhci_dma_alloc(1);
+    xhci.desc_buf = (u8 *)xhci_dma_alloc(1);
 
-    // Allocate Command Ring (64 TRBs)
-    xhci.cmd_ring = (XhciTrb *)kalloc_dma(1);
+    // Allocate Command Ring (64 TRBs). CRCR is programmed below, after the
+    // event ring, matching Circle's initialization order (slot manager, then
+    // event manager, then command manager).
+    xhci.cmd_ring = (XhciTrb *)xhci_dma_alloc(1);
     xhci.cmd_enq = 0;
     xhci.cmd_ccs = 1;
-    device_put_u64(xhci.op_base + XHCI_OP_CRCR, V2P((u64)xhci.cmd_ring) | 1ULL);
+    // Push the zeroed ring to memory: the controller must not read stale
+    // garbage beyond the TRBs we program.
+    dma_clean_invalidate(xhci.cmd_ring, PGSIZE);
 
     // Allocate Event Ring + ERST on Interrupter 0
-    xhci.evt_ring = (XhciTrb *)kalloc_dma(1);
-    xhci.erst = (XhciErstEntry *)kalloc_dma(1);
+    xhci.evt_ring = (XhciTrb *)xhci_dma_alloc(1);
+    xhci.erst = (XhciErstEntry *)xhci_dma_alloc(1);
     xhci.evt_deq = 0;
     xhci.evt_ccs = 1;
+    // The controller writes the event ring, so drop any dirty zero lines the
+    // allocator left behind (a later write-back would overwrite the events).
+    dma_clean_invalidate(xhci.evt_ring, PGSIZE);
 
     xhci.erst[0].ring_seg_base = V2P((u64)xhci.evt_ring);
     xhci.erst[0].ring_seg_size = XHCI_RING_TRBS;
     xhci.erst[0].rsvd = 0;
+    dma_clean(&xhci.erst[0], sizeof(XhciErstEntry));
 
     u64 ir0 = xhci.rt_base + 0x20UL;
     device_put_u32(ir0 + 0x08UL, 1);                       // ERSTSZ = 1
-    device_put_u64(ir0 + 0x18UL, V2P((u64)xhci.evt_ring)); // ERDP
     device_put_u64(ir0 + 0x10UL, V2P((u64)xhci.erst));     // ERSTBA
+    device_put_u64(ir0 + 0x18UL, V2P((u64)xhci.evt_ring)); // ERDP
+    device_put_u32(ir0 + 0x04UL, 0);                       // IMOD = 0
     device_put_u32(ir0 + 0x00UL, (1U << 1) | 1U);          // IMAN: IE=1, clear IP
+
+    xhci_set_cmd_ring(V2P((u64)xhci.cmd_ring));
+
+    // All DMA blocks must be inside the PCIe inbound window. Print them once
+    // so a real-hardware log can prove the addresses are sane.
+    kprintf("xhci: dma dcbaa=0x%llx cmd=0x%llx evt=0x%llx erst=0x%llx scratchpad_bufs=%u\n",
+            (unsigned long long)V2P((u64)xhci.dcbaa),
+            (unsigned long long)V2P((u64)xhci.cmd_ring),
+            (unsigned long long)V2P((u64)xhci.evt_ring),
+            (unsigned long long)V2P((u64)xhci.erst), max_sp);
+    xhci_dump_pte("cmd", xhci.cmd_ring);
+    xhci_dump_pte("evt", xhci.evt_ring);
 
     // Start xHCI Controller (USBCMD.RS = 1)
     device_put_u32(xhci.op_base + XHCI_OP_USBCMD, USBCMD_RS | USBCMD_INTE);
     delay_ms(50);
+
+    // Report the controller state, then prove the command ring and event ring
+    // actually work (DMA in both directions) with a No-Op command before any
+    // port or slot work. If this fails, nothing below can succeed.
+    u32 usbcmd_rd = device_get_u32(xhci.op_base + XHCI_OP_USBCMD);
+    u32 usbsts_rd = device_get_u32(xhci.op_base + XHCI_OP_USBSTS);
+    u32 iman_rd = device_get_u32(xhci.rt_base + 0x20UL);
+    kprintf("xhci: started USBCMD=0x%x USBSTS=0x%x IMAN=0x%x\n",
+            usbcmd_rd, usbsts_rd, iman_rd);
+    if (!(usbcmd_rd & USBCMD_RS))
+        kprintf("xhci: RUN/STOP bit did not stick (controller halted?)\n");
+    if (usbsts_rd & USBSTS_HCE)
+        kprintf("xhci: host controller error (USBSTS.HCE) is set\n");
+    if (usbsts_rd & USBSTS_HCH)
+        kprintf("xhci: host controller is halted (USBSTS.HCH)\n");
+
+    u8 noop_cc = 0;
+    bool noop_ok = xhci_send_cmd(0, 0, TRB_TYPE(TRB_TYPE_NO_OP_CMD), NULL, &noop_cc);
+    kprintf("xhci: No-Op command %s (cc=%u, USBSTS=0x%x, evt[0].control=0x%x)\n",
+            noop_ok ? "ok" : "FAILED", noop_cc,
+            device_get_u32(xhci.op_base + XHCI_OP_USBSTS),
+            xhci.evt_ring[0].control);
+    dbg_noop = noop_ok ? 1 : 0;
+
+    // Read back the ring registers, upper and lower dword separately. If the
+    // controller ignored the writes, the command ring is not running and
+    // nothing will ever complete.
+    kprintf("xhci: readback");
+    xhci_dump64(" CRCR", xhci.op_base + XHCI_OP_CRCR);
+    xhci_dump64(" DCBAAP", xhci.op_base + XHCI_OP_DCBAAP);
+    xhci_dump64(" ERSTBA", ir0 + 0x10UL);
+    xhci_dump64(" ERDP", ir0 + 0x18UL);
+    kprintf("\n");
+
+    if (!noop_ok)
+    {
+        // Try alternative CRCR programming sequences to find one the
+        // controller accepts.
+        bool cmd_ok = false;
+        for (u8 v = 1; v <= 4; v++)
+        {
+            if (xhci_cmd_probe(v))
+            {
+                cmd_ok = true;
+                break;
+            }
+        }
+        if (!cmd_ok)
+            xhci_low_event_probe();
+    }
 
     // Scan Root Hub Ports
     for (u8 p = 0; p < xhci.max_ports; p++)
@@ -1428,6 +1890,8 @@ bool xhci_init(void)
         sc = device_get_u32(xhci.op_base + XHCI_OP_PORTSC(p));
 
         speed = (u8)((sc & PORTSC_SPEED_MASK) >> PORTSC_SPEED_SHIFT);
+        kprintf("xhci: port %u after reset PORTSC=0x%x (PED=%u, speed=%u)\n",
+                p + 1, sc, (sc & PORTSC_PED) ? 1U : 0U, speed);
         if (sc & PORTSC_PED)
         {
             xhci_enumerate_device(p, speed, 0, 0, 0, 0, 0, 0);
@@ -1438,6 +1902,13 @@ bool xhci_init(void)
                     p + 1, sc, speed);
         }
     }
+
+    // Repeat the key results at the end, in case the serial capture only
+    // keeps the tail of the log.
+    kprintf("xhci: SUMMARY noop=%d port_probe=%d cmd_probe=%d CRCR=0x%x USBSTS=0x%x\n",
+            dbg_noop, dbg_port_probe, dbg_cmd_probe,
+            device_get_u32(xhci.op_base + XHCI_OP_CRCR),
+            device_get_u32(xhci.op_base + XHCI_OP_USBSTS));
 
     xhci_ack_interrupts();
     initlock(&xhci.lock, "xhci");
@@ -1465,6 +1936,7 @@ void xhci_poll(void)
         {
             arch_dsb_sy();
             XhciTrb *ev = &xhci.evt_ring[xhci.evt_deq];
+            dma_invalidate(ev, sizeof(XhciTrb));
             u32 ctrl = ev->control;
             if ((ctrl & TRB_CYCLE) != xhci.evt_ccs)
                 break;
@@ -1481,7 +1953,7 @@ void xhci_poll(void)
                 xhci.evt_ccs ^= 1;
             }
             u64 deq_pa = V2P((u64)&xhci.evt_ring[xhci.evt_deq]);
-            device_put_u64(ir0 + 0x18UL, deq_pa | (1ULL << 3));
+            xhci_write64(ir0 + 0x18UL, deq_pa | (1ULL << 3));
 
             if (type == TRB_TYPE_TRANSFER_EVT && slot >= 1 && slot <= XHCI_MAX_SLOTS)
             {

@@ -145,6 +145,11 @@ bool pcie_init(void)
     device_put_u32(PCIE_BASE + PCIE_MISC_CPU_2_PCIE_MEM_WIN0_LIMIT_HI, cpu_limit_mb >> 12);
     device_put_u32(PCIE_BASE + PCIE_MISC_CPU_2_PCIE_MEM_WIN0_HI, 0);
     device_put_u32(PCIE_BASE + PCIE_MISC_CPU_2_PCIE_MEM_WIN0_LO, VL805_BAR0_PCI_ADDR);
+    kprintf("pcie: inbound BAR2 lo=0x%x hi=0x%x | misc_ctrl=0x%x outbound win0=0x%x\n",
+            device_get_u32(PCIE_BASE + PCIE_MISC_RC_BAR2_CONFIG_LO),
+            device_get_u32(PCIE_BASE + PCIE_MISC_RC_BAR2_CONFIG_HI),
+            device_get_u32(PCIE_BASE + PCIE_MISC_MISC_CTRL),
+            device_get_u32(PCIE_BASE + PCIE_MISC_CPU_2_PCIE_MEM_WIN0_BASE_LIMIT));
 
     // 6. Deassert PERST# and wait 100 ms per PCIe spec for link training
     device_put_u32(PCIE_BASE + PCIE_RGR1_SW_INIT_1, 0);
@@ -243,6 +248,11 @@ bool pcie_init(void)
     u32 cmd = pci_cfg_read32(VL805_BUS, VL805_DEV, VL805_FN, 0x04);
     pci_cfg_write32(VL805_BUS, VL805_DEV, VL805_FN, 0x04,
                     (cmd & ~(1U << 10)) | 0x06U | 0x40U | 0x100U);
+    kprintf("pcie: endpoint command=0x%x status=0x%x (mem=%u master=%u)\n",
+            pci_cfg_read32(VL805_BUS, VL805_DEV, VL805_FN, 0x04) & 0xFFFFU,
+            pci_cfg_read32(VL805_BUS, VL805_DEV, VL805_FN, 0x04) >> 16,
+            (pci_cfg_read32(VL805_BUS, VL805_DEV, VL805_FN, 0x04) >> 1) & 1U,
+            (pci_cfg_read32(VL805_BUS, VL805_DEV, VL805_FN, 0x04) >> 2) & 1U);
 
     // 11. Ensure the endpoint advertises INTA. Circle's xHCI driver uses
     //     PCIe legacy INTA (GIC SPI 143 / INTID 175) on the Pi 4.

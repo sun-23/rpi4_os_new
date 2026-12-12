@@ -136,17 +136,25 @@ void kmain(void)
     usb_audio_init();
     uart_enable_rx_irq(); // Call uart_enable_rx_irq() during kernel startup right after gic_init_distributor() and usbhid_init()
     fb_boot_stage(3);
-    if (pcie_init())
-    {
-        xhci_init();
-    }
+
+    bool pcie_ok = pcie_init();
 
     // Hardware diagnostics without dtoverlay=disable-bt: the firmware routes
-    // GPIO14/15 to the AUX mini UART by default. QEMU uses the PL011 instead.
+    // GPIO14/15 to the AUX mini UART by default. Switch to it *before* xHCI
+    // init, otherwise the GPIO change garbles the last xHCI log lines.
     if (!pcie_is_qemu())
     {
         uart_enable_mini();
         kprintf("uart: mini UART on GPIO14/15 at 115200\n");
+    }
+
+    if (pcie_ok)
+    {
+        xhci_init();
+    }
+
+    if (!pcie_is_qemu())
+    {
         const Framebuffer *fi = fb_get_info();
         if (fi && fi->addr)
             kprintf("fb: final %ux%u pitch=%u size=%u %s\n",

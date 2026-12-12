@@ -16,6 +16,13 @@ SECTIONS
         *(.text .text.*)
     }
 
+    /* xHCI DMA memory is kept at a low physical address, like Circle's
+     * coherent region. The BCM2711 PCIe inbound window must cover it. */
+    . = ALIGN(4096);
+    .dma_low (NOLOAD) : AT(ADDR(.dma_low) - KERNBASE) {
+        *(.dma_low)
+    }
+
     . = ALIGN(4096);
     .rodata : AT(ADDR(.rodata) - KERNBASE) {
         *(.rodata .rodata.*)
