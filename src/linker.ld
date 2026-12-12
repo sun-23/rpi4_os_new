@@ -4,8 +4,8 @@ KERNBASE = 0xFFFF000000000000;
 
 SECTIONS
 {
-    /* Raspberry Pi 4B 64-bit firmware loads kernel8.img at physical 0x80000,
-     * while the kernel executes in the TTBR1_EL1 higher half. */
+    /* Raspberry Pi 4B 64-bit firmware loads the kernel image at physical
+     * 0x80000, while the kernel executes in the TTBR1_EL1 higher half. */
     . = KERNBASE + 0x80000;
 
     .text.boot : AT(0x80000) {

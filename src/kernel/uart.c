@@ -1,5 +1,7 @@
 #include <stdint.h>
 #include "aarch64.h"
+#include "fbcon.h"
+#include "mbox.h"
 #include "uart.h"
 #include "usbhid.h"
 #include "vm.h"
@@ -13,6 +15,46 @@
 #define UART_FR_RXFE (1U << 4)
 #define UART_IMSC_RXIM (1U << 4)
 #define UART_IMSC_RTIM (1U << 6)
+
+// BCM2711 AUX mini UART (UART1) at GPIO14/15 ALT5. This is the UART the
+// firmware routes to the header by default when Bluetooth owns PL011, so it
+// gives hardware diagnostics without dtoverlay=disable-bt.
+#define AUX_BASE P2V(0xFE215000ULL)
+#define AUX_ENABLES (AUX_BASE + 0x04UL)
+#define AUX_MU_IO (AUX_BASE + 0x40UL)
+#define AUX_MU_LCR (AUX_BASE + 0x4CUL)
+#define AUX_MU_LSR (AUX_BASE + 0x54UL)
+#define AUX_MU_CNTL (AUX_BASE + 0x60UL)
+#define AUX_MU_BAUD (AUX_BASE + 0x68UL)
+
+static bool mini_uart_ready;
+
+void uart_enable_mini(void)
+{
+    // Enable the AUX block (mini UART = bit 0)
+    device_put_u32(AUX_ENABLES, device_get_u32(AUX_ENABLES) | 1U);
+
+    // GPIO 14/15 -> ALT5 (mini UART)
+    u32 sel = device_get_u32(GPFSEL1);
+    sel &= ~((7U << 12) | (7U << 15));
+    sel |= ((2U << 12) | (2U << 15));
+    device_put_u32(GPFSEL1, sel);
+
+    device_put_u32(AUX_MU_CNTL, 0);
+
+    // Baud = core_clock / (8 * baud). enable_uart=1 normally selects 250 MHz.
+    u32 core = mbox_get_clock_rate(4);
+    if (core == 0)
+        core = 250000000U;
+    u32 baud = core / (8U * 115200U);
+    if (baud > 0)
+        baud -= 1;
+    device_put_u32(AUX_MU_BAUD, baud);
+
+    device_put_u32(AUX_MU_LCR, 3U);  // 8-bit
+    device_put_u32(AUX_MU_CNTL, 3U); // enable TX + RX
+    mini_uart_ready = true;
+}
 
 void uart_enable_rx_irq(void)
 {
@@ -75,6 +117,13 @@ void uart_putc(char c) {
     while (device_get_u32(UART0_FR) & (1U << 5))
         arch_yield();
     device_put_u32(UART0_DR, (u32)c);
+    fbcon_putc(c);
+
+    if (mini_uart_ready) {
+        while (!(device_get_u32(AUX_MU_LSR) & (1U << 5)))
+            arch_yield();
+        device_put_u32(AUX_MU_IO, (u32)(u8)c);
+    }
 }
 
 void uart_puts(const char *s) {

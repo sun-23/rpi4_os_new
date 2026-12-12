@@ -4,6 +4,18 @@ CROSS   ?= $(shell command -v aarch64-elf-gcc >/dev/null 2>&1 && echo aarch64-el
 ####### qemu 11.2.0-rc0 (or later) is required for the raspi4b machine model xhci support
 QEMU := $(CURDIR)/tools/qemu/bin/qemu-system-aarch64
 
+OS_TYPE := $(shell uname)
+
+DISPLAY_MODE := default
+
+ifeq ($(OS_TYPE),Darwin)
+	DISPLAY_MODE := cocoa
+else ifeq ($(OS_TYPE),Linux)
+	DISPLAY_MODE := default
+else
+	$(error Unknown OS: $(OS_TYPE))
+endif
+
 # On hosts without memfd (macOS) QEMU backs the guest framebuffer's shareable
 # display surface with a temp file under $TMPDIR. If the inherited TMPDIR is
 # stale (e.g. points at a per-boot dir that no longer exists) QEMU aborts with
@@ -62,12 +74,39 @@ SD_FILES  += $(DOOM_WAD)
 endif
 
 TARGET_ELF := $(BUILD_DIR)/kernel8.elf
-TARGET_IMG := $(BUILD_DIR)/kernel8.img
+TARGET_IMG := $(BUILD_DIR)/kernel.img
 TARGET_ASM := $(BUILD_DIR)/kernel8.asm
 SD_IMG     := $(BUILD_DIR)/sd.img
 SD_IMAGE_BYTES := 67108864
 
-.PHONY: all kernel user doom clean run run-usb-audio run-gdb disasm sd-check
+# Boot files placed in the FAT32 boot partition of sd.img so the resulting
+# image is complete and flashable with Raspberry Pi Imager.
+# start4.elf and fixup4.dat are not part of this repo: copy them from the
+# official raspberrypi/firmware boot/ directory (or from an existing Pi boot
+# partition) into firmware/ (or point BOOT_FW_DIR elsewhere).
+BOOT_FW_DIR ?= firmware
+START4_ELF  := $(BOOT_FW_DIR)/start4.elf
+FIXUP4_DAT  := $(BOOT_FW_DIR)/fixup4.dat
+
+# mkfs_fat32.py writes 8.3 names, so give the DTB a short name and point
+# config.txt at it with device_tree=bcm2711.dtb.
+DTB_SHORT := $(BUILD_DIR)/bcm2711.dtb
+
+# The Makefile produces the raw kernel as build/kernel.img, but the Pi 4
+# firmware's 64-bit loader keys off the canonical boot filename, so the SD
+# image carries a copy named kernel8.img (config.txt selects it).
+BOOT_KERNEL := $(BUILD_DIR)/boot/kernel8.img
+
+# Boot partition contents: kernel + config + DTB (+ firmware when available).
+BOOT_FILES := $(BOOT_KERNEL) config.txt $(DTB_SHORT)
+ifneq ($(wildcard $(START4_ELF)),)
+ifneq ($(wildcard $(FIXUP4_DAT)),)
+BOOT_FILES += $(START4_ELF) $(FIXUP4_DAT)
+endif
+endif
+SD_FILES += $(BOOT_FILES)
+
+.PHONY: all kernel user doom clean run run-usb-audio run-gdb disasm sd-check image payload
 
 all: kernel
 
@@ -85,13 +124,23 @@ $(BUILD_DIR)/kernel/%.o: $(KERN_DIR)/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-# Link kernel ELF and extract raw kernel8.img
+# Link kernel ELF and extract the raw kernel image (kernel.img)
 $(TARGET_ELF): $(KERN_OBJS) $(LDSCRIPT)
 	@mkdir -p $(dir $@)
 	$(LD) $(LDFLAGS) $(KERN_OBJS) -o $@
 
 $(TARGET_IMG): $(TARGET_ELF)
 	$(OBJCOPY) -O binary $< $@
+
+# Short 8.3 name for the DTB inside the FAT32 boot partition (see config.txt).
+$(DTB_SHORT): bcm2711-rpi-4-b.dtb
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+# Boot copy with the canonical Pi 4 64-bit kernel filename.
+$(BOOT_KERNEL): $(TARGET_IMG)
+	@mkdir -p $(dir $@)
+	cp $< $@
 
 # # Compile standalone user programs in src/usr/ (for Labs 3-5)
 # $(BUILD_DIR)/usr/%: $(USR_DIR)/%.c
@@ -128,8 +177,10 @@ else
 QEMU_AUDIODEV ?= none
 endif
 
-# Create a 64 MB FAT32 SD card image containing the user ELFs and, when
-# present, DOOM.ELF + DOOM1.WAD.
+# Create a 64 MB FAT32 SD card image containing the user ELFs, DOOM when
+# present, and the boot partition files (kernel.img, config.txt, DTB and,
+# when available, start4.elf/fixup4.dat). The result is a complete image:
+# write build/sd.img to a microSD card with Raspberry Pi Imager.
 $(SD_IMG): $(SD_FILES) tools/mkfs_fat32.py
 	python3 tools/mkfs_fat32.py $@ $(SD_FILES)
 	@test "$$(wc -c < $@)" -eq $(SD_IMAGE_BYTES) || \
@@ -139,6 +190,117 @@ disasm: $(TARGET_ELF)
 	$(OBJDUMP) -d -S $< > $(TARGET_ASM)
 
 sd: $(SD_IMG)
+
+# Flashable single image for Raspberry Pi Imager ("Use custom").
+# Forced rebuild: adding start4.elf/fixup4.dat after a previous build must
+# still be picked up even though sd.img is newer than the new files.
+image: $(SD_FILES)
+	@rm -f $(SD_IMG)
+	@$(MAKE) --no-print-directory $(SD_IMG)
+	@echo "Wrote $(SD_IMG)  ->  select this file in Raspberry Pi Imager (Use custom)."
+	@if [ ! -f $(START4_ELF) ] || [ ! -f $(FIXUP4_DAT) ]; then \
+		echo "WARNING: $(START4_ELF) / $(FIXUP4_DAT) not found."; \
+		echo "         Put the official Pi 4 firmware boot files in $(BOOT_FW_DIR)/ and rerun 'make image'."; \
+		echo "         Without them the card will not boot on real hardware (QEMU is unaffected)."; \
+	fi
+
+# Payload for the "replace files in a normal Pi OS image" workflow: flash
+# Raspberry Pi OS with Imager (it creates a known-good MBR/FAT32 boot
+# partition, start4.elf, fixup4.dat and overlays/), then copy everything from
+# build/sd-card/ onto the boot partition, overwriting kernel8.img/config.txt.
+PAYLOAD_DIR := $(BUILD_DIR)/sd-card
+PAYLOAD_FILES := $(BOOT_KERNEL) $(USR_ELFS) $(DOOM_ELF)
+ifneq ($(wildcard $(DOOM_WAD)),)
+PAYLOAD_FILES += $(DOOM_WAD)
+endif
+
+payload: $(PAYLOAD_FILES) config-pi-os.txt
+	@rm -rf $(PAYLOAD_DIR)
+	@mkdir -p $(PAYLOAD_DIR)
+	@cp $(BOOT_KERNEL) $(PAYLOAD_DIR)/kernel8.img
+	@cp config-pi-os.txt $(PAYLOAD_DIR)/config.txt
+	@for f in $(USR_ELFS) $(DOOM_ELF) $(DOOM_WAD); do \
+		[ -f "$$f" ] || continue; \
+		n=$$(basename "$$f"); \
+		b=$${n%%.*}; e=$${n##*.}; \
+		b=$$(printf '%s' "$$b" | tr 'a-z' 'A-Z' | cut -c1-8); \
+		e=$$(printf '%s' "$$e" | tr 'a-z' 'A-Z' | cut -c1-3); \
+		cp "$$f" "$(PAYLOAD_DIR)/$$b.$$e"; \
+	done
+	@echo "Payload ready in $(PAYLOAD_DIR):"
+	@ls -1 $(PAYLOAD_DIR)
+
+# Self-contained kernel8.img: embeds a complete FAT32 payload (all user ELFs
+# plus DOOM/WAD) directly in the kernel binary. Only kernel8.img then needs to
+# be replaced on a stock Raspberry Pi OS boot partition; no other files or
+# hand-built SD image are required.
+EMBED_BUILD := $(BUILD_DIR)/embed
+EMBED_PAYLOAD_MB ?= 36
+EMBED_FILES := $(USR_ELFS) $(DOOM_ELF)
+ifneq ($(wildcard $(DOOM_WAD)),)
+EMBED_FILES += $(DOOM_WAD)
+endif
+
+EMBED_OBJS := $(patsubst $(KERN_DIR)/%.S,$(EMBED_BUILD)/kernel/%.o,$(KERN_ASM)) \
+              $(patsubst $(KERN_DIR)/%.c,$(EMBED_BUILD)/kernel/%.o,$(KERN_C))
+EMBED_PAYLOAD_IMG := $(EMBED_BUILD)/payload.img
+EMBED_PAYLOAD_S := $(EMBED_BUILD)/payload.S
+EMBED_PAYLOAD_O := $(EMBED_BUILD)/payload.o
+EMBED_ELF := $(EMBED_BUILD)/kernel8.elf
+EMBED_IMG := $(EMBED_BUILD)/kernel8.img
+
+$(EMBED_BUILD)/kernel/%.o: $(KERN_DIR)/%.S
+	@mkdir -p $(dir $@)
+	$(AS) $(ASFLAGS) -c $< -o $@
+
+$(EMBED_BUILD)/kernel/%.o: $(KERN_DIR)/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -DEMBEDDED_SD -c $< -o $@
+
+$(EMBED_PAYLOAD_IMG): $(EMBED_FILES) tools/mkfs_fat32.py
+	@mkdir -p $(dir $@)
+	python3 tools/mkfs_fat32.py --size-mb $(EMBED_PAYLOAD_MB) $@ $(EMBED_FILES)
+
+$(EMBED_PAYLOAD_S): $(EMBED_PAYLOAD_IMG)
+	@mkdir -p $(dir $@)
+	@printf '\t.section .rodata.embedded_payload, "a"\n\t.balign 16\n\t.global _binary_embedded_payload_start\n_binary_embedded_payload_start:\n\t.incbin "%s"\n\t.global _binary_embedded_payload_end\n_binary_embedded_payload_end:\n\t.balign 16\n' "$(EMBED_PAYLOAD_IMG)" > $@
+
+$(EMBED_PAYLOAD_O): $(EMBED_PAYLOAD_S)
+	$(AS) $(ASFLAGS) -c $< -o $@
+
+$(EMBED_ELF): $(EMBED_OBJS) $(EMBED_PAYLOAD_O) $(LDSCRIPT)
+	@mkdir -p $(dir $@)
+	$(LD) $(LDFLAGS) $(EMBED_OBJS) $(EMBED_PAYLOAD_O) -o $@
+
+$(EMBED_IMG): $(EMBED_ELF)
+	$(OBJCOPY) -O binary $< $@
+
+.PHONY: embed embed-image
+embed: $(EMBED_IMG)
+	@echo "Self-contained kernel: $(EMBED_IMG) (payload $(EMBED_PAYLOAD_MB) MB embedded)"
+	@echo "Replace kernel8.img on the Pi OS boot partition with this single file."
+
+# Optional: a complete flashable image containing only the firmware, config,
+# DTB and the self-contained kernel8.img. No user files or external SD needed.
+EMBED_IMAGE_MB ?= 48
+EMBED_IMAGE := $(EMBED_BUILD)/sd.img
+EMBED_IMAGE_FILES := $(EMBED_IMG) config.txt $(DTB_SHORT)
+ifneq ($(wildcard $(START4_ELF)),)
+ifneq ($(wildcard $(FIXUP4_DAT)),)
+EMBED_IMAGE_FILES += $(START4_ELF) $(FIXUP4_DAT)
+endif
+endif
+
+$(EMBED_IMAGE): $(EMBED_IMAGE_FILES) tools/mkfs_fat32.py
+	@mkdir -p $(dir $@)
+	python3 tools/mkfs_fat32.py --size-mb $(EMBED_IMAGE_MB) $@ $(EMBED_IMAGE_FILES)
+
+embed-image: $(EMBED_IMAGE)
+	@echo "Self-contained flashable image: $(EMBED_IMAGE)"
+	@echo "Pi Imager -> Use custom -> select this file."
+	@if [ ! -f $(START4_ELF) ] || [ ! -f $(FIXUP4_DAT) ]; then \
+		echo "WARNING: start4.elf/fixup4.dat missing in $(BOOT_FW_DIR); image is not bootable."; \
+	fi
 
 # A truncated sd.img (interrupted mkfs, disk full) is worse than none: make
 # would treat it as up to date and QEMU would boot an image with no FAT. Drop
@@ -158,13 +320,24 @@ run: $(TARGET_IMG) $(QEMU_TMPDIR) sd-check
 		-dtb bcm2711-rpi-4-b.dtb \
 		-drive file=$(SD_IMG),if=sd,format=raw \
 		$(QEMU_USB_FLAGS) \
-		-display cocoa \
+		-display $(DISPLAY_MODE) \
+		-serial stdio
+
+run-embed: $(TARGET_IMG) $(QEMU_TMPDIR) sd-check
+	@test -f $(SD_IMG) || $(MAKE) sd
+	env TMPDIR=$(QEMU_TMPDIR) $(QEMU) -M raspi4b -cpu cortex-a72 -m 2G -smp 4 \
+		-kernel build/embed/kernel8.img \
+		-dtb bcm2711-rpi-4-b.dtb \
+		-drive file=$(SD_IMG),if=sd,format=raw \
+		$(QEMU_USB_FLAGS) \
+		-display $(DISPLAY_MODE) \
 		-serial stdio
 
 
 # -audiodev $(QEMU_AUDIODEV),id=snd0 \
 # -audiodev wav,id=snd0,path=$(CURDIR)/usb-test.wav \
 # Same as `make run`, plus QEMU's USB Audio Class 1.0 device.
+
 run-usb-audio: $(TARGET_IMG) $(QEMU_TMPDIR) sd-check
 	@test -f $(SD_IMG) || $(MAKE) sd
 	env TMPDIR=$(QEMU_TMPDIR) $(QEMU) -M raspi4b -cpu cortex-a72 -m 2G -smp 4 \
@@ -174,7 +347,7 @@ run-usb-audio: $(TARGET_IMG) $(QEMU_TMPDIR) sd-check
 		$(QEMU_USB_FLAGS) \
 		-audiodev $(QEMU_AUDIODEV),id=snd0 \
 		-device usb-audio,bus=xhci.0,audiodev=snd0 \
-		-display cocoa \
+		-display $(DISPLAY_MODE) \
 		-serial stdio
 
 # Test Hot-Plug in QEMU Monitor:Open the monitor via View -> compat_monitor() in the QEMU menu bar
@@ -195,7 +368,7 @@ run-gdb: $(TARGET_ELF) $(TARGET_IMG) $(QEMU_TMPDIR) sd-check
 		-device qemu-xhci,bus=pcie.1,id=xhci,msi=off,msix=off \
 		-device usb-kbd,bus=xhci.0 \
 		-device usb-mouse,bus=xhci.0 \
-		-display cocoa \
+		-display $(DISPLAY_MODE) \
 		-serial stdio -S -s
 
 clean:

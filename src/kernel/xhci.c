@@ -86,6 +86,19 @@ typedef struct __attribute__((packed))
     u32 rsvd;
 } XhciErstEntry;
 
+// State of a USB 2.0 hub that has been enumerated. The xHCI Slot Context of a
+// device behind a hub must carry the hub's slot ID and downstream port number
+// (TT fields) for split transactions to full/low-speed devices.
+typedef struct
+{
+    bool active;
+    u8 slot_id;
+    u8 port_id;
+    u8 nports;
+    u8 mtt; // multiple transaction translators
+    u8 ttt; // TT think time
+} XhciHub;
+
 static struct
 {
     Spinlock lock;
@@ -114,6 +127,9 @@ static struct
     u8 evt_ccs;
 
     UsbHidDevice hid_devs[XHCI_MAX_SLOTS];
+    XhciHub hubs[XHCI_MAX_SLOTS];
+    u8 port_usb2[256];
+    bool protocol_caps;
 } xhci;
 
 static inline void device_put_u64(u64 addr, u64 val)
@@ -166,6 +182,47 @@ static void xhci_handoff_bios(u32 hccparams1)
             device_put_u32(ext_addr + 4, 0);
             break;
         }
+        if (next == 0)
+            break;
+        ext_addr += ((u64)next << 2);
+    }
+}
+
+static void xhci_detect_protocols(u32 hccparams1)
+{
+    xhci.protocol_caps = false;
+    for (u32 i = 0; i < 256; i++)
+        xhci.port_usb2[i] = 0;
+
+    u32 xecp = (hccparams1 >> 16) & 0xFFFFU;
+    if (xecp == 0)
+        return;
+
+    u64 ext_addr = xhci.cap_base + ((u64)xecp << 2);
+    for (int guard = 0; guard < 64; guard++)
+    {
+        u32 cap = device_get_u32(ext_addr);
+        u8 cap_id = (u8)(cap & 0xFFU);
+        u8 next = (u8)((cap >> 8) & 0xFFU);
+
+        if (cap_id == 2) // Supported Protocol
+        {
+            // bcdUSB is stored in bits 31:16; the major revision is the high
+            // byte. Port Offset (1-based) and Port Count follow at +8.
+            u8 major = (u8)(cap >> 24);
+            u32 ports = device_get_u32(ext_addr + 8);
+            u8 start = (u8)(ports & 0xFFU);
+            u8 count = (u8)((ports >> 8) & 0xFFU);
+
+            xhci.protocol_caps = true;
+            for (u32 i = 0; i < count; i++)
+            {
+                u32 port = (u32)start + i;
+                if (port >= 1 && port <= xhci.max_ports)
+                    xhci.port_usb2[port - 1] = (major == 2);
+            }
+        }
+
         if (next == 0)
             break;
         ext_addr += ((u64)next << 2);
@@ -311,6 +368,20 @@ static void xhci_teardown_port(u8 port_id)
             kprintf("xhci: detached USB %s on port %u (slot %u)\n",
                     was_audio ? "Audio" : (dev->protocol == 1 ? "Keyboard" : "Mouse"),
                     port_id, slot_id);
+        }
+    }
+
+    for (u32 i = 0; i < XHCI_MAX_SLOTS; i++)
+    {
+        XhciHub *hub = &xhci.hubs[i];
+        if (hub->active && hub->port_id == port_id)
+        {
+            u8 slot_id = hub->slot_id;
+            hub->active = false;
+            ring_enqueue(xhci.cmd_ring, &xhci.cmd_enq, &xhci.cmd_ccs,
+                         0, 0, TRB_TYPE(TRB_TYPE_DISABLE_SLOT) | ((u32)slot_id << 24));
+            ring_doorbell(0, 0);
+            kprintf("xhci: detached USB2 Hub on port %u (slot %u)\n", port_id, slot_id);
         }
     }
 }
@@ -660,16 +731,277 @@ static bool xhci_setup_audio(UsbHidDevice *dev, const u8 *desc, u16 total_len,
     return true;
 }
 
-static void xhci_setup_hid_device(u8 port_idx, u8 speed)
+// ---------------------------------------------------------------------------
+// Device enumeration
+//
+// On a real Raspberry Pi 4 all USB 2.0 traffic goes through an on-board VIA
+// Labs 4-port USB 2.0 hub that sits on root port 1 (lsusb -t: 1-1, with the
+// keyboard/mouse at 1-1.x). A keyboard or mouse is therefore never a direct
+// child of a root port, so the driver must be able to enumerate a hub and then
+// address the devices behind it. QEMU has no such hub, which is why direct
+// root-port enumeration alone worked there.
+// ---------------------------------------------------------------------------
+
+#define USB_DESC_DEVICE 1
+#define USB_DESC_CONFIG 2
+#define USB_DESC_HUB    0x29
+
+// Hub class requests / port feature selectors
+#define HUB_SET_FEATURE        3
+#define HUB_CLEAR_FEATURE      1
+#define HUB_FEAT_PORT_POWER    8
+#define HUB_FEAT_PORT_RESET    4
+#define HUB_FEAT_C_PORT_CONN   16
+#define HUB_FEAT_C_PORT_RESET  20
+
+#define TRB_TYPE_EVALUATE_CONTEXT 13U
+
+static void xhci_setup_hub(UsbHidDevice *hub, u8 slot_id, u8 port_idx,
+                           u8 speed, u8 mtt, u8 tier, u32 route,
+                           u8 tt_slot, u8 tt_port, u8 tt_mtt, u8 tt_ttt);
+static void xhci_enumerate_device(u8 port_idx, u8 speed, u32 route,
+                                  u8 tt_slot, u8 tt_port, u8 tt_mtt, u8 tt_ttt,
+                                  u8 tier);
+
+// Fill the Slot Context.
+//
+// RouteString tells the controller how to reach a device that is behind one or
+// more hubs: four bits per tier, tier 0 in bits 3:0. It is required for every
+// device behind a hub, including full-speed devices on a full-speed hub.
+//
+// The transaction-translator fields (TTHubSlotID/TTPortNumber/TTT/MTT) are
+// only valid for a full/low-speed device behind a high-speed hub, where the
+// controller has to issue split transactions. For everything else they must
+// stay zero.
+static void xhci_fill_slot_ctx(u32 *sc, u8 port_idx, u8 speed, u8 entries,
+                               u32 route, u8 tt_slot, u8 tt_port, u8 tt_mtt,
+                               u8 tt_ttt)
+{
+    sc[0] = (route & 0xFFFFFU) | ((u32)entries << 27) | ((u32)speed << 20);
+    if (tt_slot && tt_mtt)
+        sc[0] |= (1U << 25); // MTT
+    sc[1] = ((u32)(port_idx + 1) << 16);
+    if (tt_slot)
+        sc[2] = (u32)tt_slot | ((u32)tt_port << 8) | ((u32)tt_ttt << 16);
+}
+
+// Update EP0's max packet size with Evaluate Context. Full-speed devices may
+// advertise 8/16/32/64 bytes in bMaxPacketSize0, which differs from the
+// initial guess used for Address Device.
+static bool xhci_set_ep0_mps(UsbHidDevice *dev, u16 mps)
+{
+    u8 *in_ctx = xhci.in_ctx_buf;
+    u8 *out_ctx = (u8 *)xhci.dev_ctx[dev->slot_id];
+    if (!in_ctx || !out_ctx)
+        return false;
+
+    zero_page(in_ctx);
+
+    usize copy = (usize)xhci.ctx_size * 31U;
+    if (copy > PGSIZE - xhci.ctx_size)
+        copy = PGSIZE - xhci.ctx_size;
+    for (usize i = 0; i < copy; i++)
+        in_ctx[xhci.ctx_size + i] = out_ctx[i];
+
+    u32 *icc = (u32 *)in_ctx;
+    icc[0] = 0;         // no contexts dropped
+    icc[1] = (1U << 1); // add EP0 context
+
+    u32 *ep0 = (u32 *)(in_ctx + 2 * xhci.ctx_size);
+    ep0[1] = (ep0[1] & ~(0xFFFFU << 16)) | ((u32)mps << 16);
+
+    u8 cc = 0;
+    return xhci_send_cmd(V2P((u64)in_ctx), 0,
+                         TRB_TYPE(TRB_TYPE_EVALUATE_CONTEXT) | ((u32)dev->slot_id << 24),
+                         NULL, &cc);
+}
+
+static void xhci_setup_hub(UsbHidDevice *hub, u8 slot_id, u8 port_idx,
+                           u8 speed, u8 mtt, u8 tier, u32 route,
+                           u8 tt_slot, u8 tt_port, u8 tt_mtt, u8 tt_ttt)
+{
+    u8 *buf = xhci.desc_buf;
+
+    // Standard hub descriptor: 9 bytes are enough to read bNbrPorts (offset 2)
+    // and bPwrOn2PwrGood (offset 5).
+    if (!xhci_control_xfer(hub, 0xA0, 6, (USB_DESC_HUB << 8) | 0, 0, 9, buf))
+    {
+        kprintf("xhci: hub slot %u GET_DESCRIPTOR(Hub) failed\n", slot_id);
+        return;
+    }
+
+    u8 nports = buf[2];
+    u16 chars = (u16)buf[3] | ((u16)buf[4] << 8);
+    // wHubCharacteristics bits 6:5 are the TT think time.
+    u8 ttt = (u8)((chars >> 5) & 0x3U);
+    if (nports == 0 || nports > 15)
+    {
+        kprintf("xhci: hub slot %u invalid port count %u\n", slot_id, nports);
+        return;
+    }
+
+    // Mark this slot as a hub (Hub=1, NumberOfPorts) so its downstream ports
+    // can act as transaction translators for split transactions.
+    u8 *in_ctx = xhci.in_ctx_buf;
+    u8 *out_ctx = (u8 *)xhci.dev_ctx[slot_id];
+    if (!in_ctx || !out_ctx)
+        return;
+
+    zero_page(in_ctx);
+    usize copy = (usize)xhci.ctx_size * 31U;
+    if (copy > PGSIZE - xhci.ctx_size)
+        copy = PGSIZE - xhci.ctx_size;
+    for (usize i = 0; i < copy; i++)
+        in_ctx[xhci.ctx_size + i] = out_ctx[i];
+
+    u32 *icc = (u32 *)in_ctx;
+    icc[0] = 0; // no contexts dropped
+    icc[1] = 1; // add (update) slot context
+
+    u32 *sc = (u32 *)(in_ctx + xhci.ctx_size);
+    sc[0] |= (1U << 26); // Hub
+    if (speed == 3)
+    {
+        sc[0] = (sc[0] & ~(1U << 25)) | ((mtt ? 1U : 0U) << 25);
+        sc[2] = (sc[2] & ~(3U << 16)) | ((u32)ttt << 16);
+    }
+    sc[1] = (sc[1] & 0x00FFFFFFU) | ((u32)nports << 24); // NumberOfPorts
+
+    u8 cc = 0;
+    if (!xhci_send_cmd(V2P((u64)in_ctx), 0,
+                       TRB_TYPE(TRB_TYPE_EVALUATE_CONTEXT) | ((u32)slot_id << 24),
+                       NULL, &cc))
+    {
+        kprintf("xhci: hub slot %u Evaluate Context failed (cc=%u)\n", slot_id, cc);
+        return;
+    }
+
+    xhci.hubs[slot_id - 1].active = true;
+    xhci.hubs[slot_id - 1].slot_id = slot_id;
+    xhci.hubs[slot_id - 1].port_id = port_idx + 1;
+    xhci.hubs[slot_id - 1].nports = nports;
+    xhci.hubs[slot_id - 1].mtt = mtt;
+    xhci.hubs[slot_id - 1].ttt = ttt;
+
+    kprintf("xhci: enumerated USB2 Hub on port %u (slot %u, %u ports, speed=%u, mtt=%u, ttt=%u)\n",
+            port_idx + 1, slot_id, nports, speed, mtt, ttt);
+
+    // Power all downstream ports, then let them settle.
+    for (u8 p = 1; p <= nports; p++)
+        xhci_control_xfer(hub, 0x23, HUB_SET_FEATURE, HUB_FEAT_PORT_POWER, p, 0, NULL);
+    delay_ms(510);
+
+    for (u8 p = 1; p <= nports; p++)
+    {
+        u8 st[4];
+        if (!xhci_control_xfer(hub, 0xA3, 0, 0, p, 4, st))
+            continue;
+        u16 ps = (u16)st[0] | ((u16)st[1] << 8);
+        u16 pc = (u16)st[2] | ((u16)st[3] << 8);
+
+        if (!(ps & 0x0001U)) // no connection
+        {
+            if (pc & 0x0001U)
+                xhci_control_xfer(hub, 0x23, HUB_CLEAR_FEATURE,
+                                  HUB_FEAT_C_PORT_CONN, p, 0, NULL);
+            continue;
+        }
+
+        // Reset the downstream port and wait for PORT_ENABLE.
+        xhci_control_xfer(hub, 0x23, HUB_SET_FEATURE, HUB_FEAT_PORT_RESET, p, 0, NULL);
+        bool enabled = false;
+        for (int w = 0; w < 500; w++)
+        {
+            delay_ms(1);
+            if (!xhci_control_xfer(hub, 0xA3, 0, 0, p, 4, st))
+                continue;
+            ps = (u16)st[0] | ((u16)st[1] << 8);
+            if (ps & 0x0002U) // PORT_ENABLE
+            {
+                enabled = true;
+                break;
+            }
+        }
+        if (!enabled)
+        {
+            kprintf("xhci: hub slot %u port %u did not enable (status=0x%x)\n",
+                    slot_id, p, ps);
+            xhci_control_xfer(hub, 0x23, HUB_CLEAR_FEATURE,
+                              HUB_FEAT_C_PORT_RESET, p, 0, NULL);
+            continue;
+        }
+
+        delay_ms(100); // settle after reset (Circle uses 100 ms)
+
+        // The port speed is only valid once the port is enabled.
+        xhci_control_xfer(hub, 0xA3, 0, 0, p, 4, st);
+        ps = (u16)st[0] | ((u16)st[1] << 8);
+        u8 cspeed;
+        if (ps & (1U << 9))
+            cspeed = 2; // low speed
+        else if (ps & (1U << 10))
+            cspeed = 3; // high speed
+        else
+            cspeed = 1; // full speed
+
+        if (pc & 0x0001U)
+            xhci_control_xfer(hub, 0x23, HUB_CLEAR_FEATURE,
+                              HUB_FEAT_C_PORT_CONN, p, 0, NULL);
+        xhci_control_xfer(hub, 0x23, HUB_CLEAR_FEATURE,
+                          HUB_FEAT_C_PORT_RESET, p, 0, NULL);
+
+        kprintf("xhci: hub slot %u port %u connected (status=0x%x speed=%u)\n",
+                slot_id, p, ps, cspeed);
+
+        if (tier >= 5)
+        {
+            kprintf("xhci: hub nesting too deep, skipping\n");
+            continue;
+        }
+
+        // Route string nibble for this tier. Devices behind a high-speed hub
+        // use that hub as their transaction translator; a full-speed hub can
+        // only repeat traffic, so it inherits the translator (if any) from
+        // further up the tree.
+        u32 child_route = route | ((u32)p << (4 * tier));
+        u8 child_tt_slot = tt_slot;
+        u8 child_tt_port = tt_port;
+        u8 child_tt_mtt = tt_mtt;
+        u8 child_tt_ttt = tt_ttt;
+        if (speed == 3 && cspeed < 3)
+        {
+            child_tt_slot = slot_id;
+            child_tt_port = p;
+            child_tt_mtt = mtt;
+            child_tt_ttt = ttt;
+        }
+        else if (cspeed == 3)
+        {
+            // A high-speed device never goes through a translator.
+            child_tt_slot = 0;
+            child_tt_port = 0;
+            child_tt_mtt = 0;
+            child_tt_ttt = 0;
+        }
+
+        xhci_enumerate_device(port_idx, cspeed, child_route,
+                              child_tt_slot, child_tt_port, child_tt_mtt,
+                              child_tt_ttt, tier + 1);
+    }
+}
+
+static void xhci_enumerate_device(u8 port_idx, u8 speed, u32 route,
+                                  u8 tt_slot, u8 tt_port, u8 tt_mtt, u8 tt_ttt,
+                                  u8 tier)
 {
     u8 slot_id = 0, cc = 0;
-    if (!xhci_send_cmd(0, 0, TRB_TYPE(TRB_TYPE_ENABLE_SLOT), &slot_id, &cc) || slot_id == 0 || slot_id > XHCI_MAX_SLOTS)
+    if (!xhci_send_cmd(0, 0, TRB_TYPE(TRB_TYPE_ENABLE_SLOT), &slot_id, &cc) ||
+        slot_id == 0 || slot_id > XHCI_MAX_SLOTS)
     {
         kprintf("xhci: Enable Slot failed on port %u (cc=%u)\n", port_idx + 1, cc);
         return;
     }
 
-    // Allocate (or reuse on hot-plug) DMA pages for Device Output Context + EP0 Ring
     if (!xhci.dev_ctx[slot_id])
     {
         xhci.dev_ctx[slot_id] = kalloc_dma(1);
@@ -677,9 +1009,7 @@ static void xhci_setup_hid_device(u8 port_idx, u8 speed)
             return;
     }
     else
-    {
         zero_page(xhci.dev_ctx[slot_id]);
-    }
 
     UsbHidDevice *dev = &xhci.hid_devs[slot_id - 1];
     XhciTrb *ep0_ring = dev->ep0_ring ? dev->ep0_ring : (XhciTrb *)kalloc_dma(1);
@@ -710,6 +1040,7 @@ static void xhci_setup_hid_device(u8 port_idx, u8 speed)
     dev->audio_rate = 0;
     dev->audio_packet_size = 0;
     dev->audio_done_idx = 0;
+    dev->audio_started = false;
     dev->intr_ep_num = 0;
     dev->intr_mps = 0;
     dev->intr_interval = 0;
@@ -723,77 +1054,109 @@ static void xhci_setup_hid_device(u8 port_idx, u8 speed)
 
     u8 *out_ctx = (u8 *)xhci.dev_ctx[slot_id];
     u8 *in_ctx = xhci.in_ctx_buf;
-    u8 *desc_buf = xhci.desc_buf;
+    u8 *desc = xhci.desc_buf;
 
     xhci.dcbaa[slot_id] = V2P((u64)out_ctx);
     arch_dsb_sy();
 
-    // Populate Input Control Context (index 0): Add Slot Context (bit 0) + EP0 Context (bit 1)
     u32 *icc = (u32 *)in_ctx;
-    icc[1] = (1U << 0) | (1U << 1);
+    icc[1] = (1U << 0) | (1U << 1); // add slot + EP0 context
 
-    // Slot Context (index 1 * ctx_size): Route=0, Speed, Context Entries=1, Root Hub Port = port_idx + 1
     u32 *sc = (u32 *)(in_ctx + xhci.ctx_size);
-    sc[0] = (1U << 27) | ((u32)speed << 20);
-    sc[1] = ((u32)(port_idx + 1) << 16);
+    xhci_fill_slot_ctx(sc, port_idx, speed, 1, route, tt_slot, tt_port,
+                       tt_mtt, tt_ttt);
 
-    // EP0 Context (index 2 * ctx_size): EP Type = Control (4), MPS, CErr = 3, Dequeue Ptr | DCS=1
     u16 mps = default_ep0_mps(speed);
     u32 *ep0 = (u32 *)(in_ctx + 2 * xhci.ctx_size);
     ep0[1] = ((u32)mps << 16) | (4U << 3) | (3U << 1);
     u64 ep0_pa = V2P((u64)ep0_ring) | 1ULL;
     ep0[2] = (u32)ep0_pa;
     ep0[3] = (u32)(ep0_pa >> 32);
-    ep0[4] = 8; // Average TRB length
+    ep0[4] = 8;
 
     if (!xhci_send_cmd(V2P((u64)in_ctx), 0,
                        TRB_TYPE(TRB_TYPE_ADDRESS_DEV) | ((u32)slot_id << 24),
                        NULL, &cc))
     {
-        kprintf("xhci: Address Device failed slot %u (cc=%u)\n", slot_id, cc);
+        kprintf("xhci: Address Device failed slot %u port %u (cc=%u)\n",
+                slot_id, port_idx + 1, cc);
         return;
     }
 
-    // Fetch Configuration Descriptor (first 64 bytes) to find HID Boot Keyboard/Mouse
-    if (!xhci_control_xfer(dev, 0x80, 6, (2U << 8) | 0, 0, 64, desc_buf))
+    // First read 8 bytes of the device descriptor to learn bMaxPacketSize0.
+    if (!xhci_control_xfer(dev, 0x80, 6, (USB_DESC_DEVICE << 8) | 0, 0, 8, desc))
+    {
+        kprintf("xhci: GET_DESCRIPTOR(Device,8) failed slot %u\n", slot_id);
+        return;
+    }
+    u8 real_mps = desc[7];
+    if ((real_mps == 8 || real_mps == 16 || real_mps == 32 || real_mps == 64) &&
+        real_mps != mps)
+    {
+        if (xhci_set_ep0_mps(dev, real_mps))
+            mps = real_mps;
+        else
+            kprintf("xhci: slot %u Evaluate Context (EP0 mps=%u) failed\n",
+                    slot_id, real_mps);
+    }
+
+    if (!xhci_control_xfer(dev, 0x80, 6, (USB_DESC_DEVICE << 8) | 0, 0, 18, desc))
+    {
+        kprintf("xhci: GET_DESCRIPTOR(Device) failed slot %u\n", slot_id);
+        return;
+    }
+    u8 dev_class = desc[4];
+    u16 id_vid = (u16)desc[8] | ((u16)desc[9] << 8);
+    u16 id_pid = (u16)desc[10] | ((u16)desc[11] << 8);
+
+    if (!xhci_control_xfer(dev, 0x80, 6, (USB_DESC_CONFIG << 8) | 0, 0, 9, desc))
+    {
+        kprintf("xhci: GET_DESCRIPTOR(Config,9) failed slot %u\n", slot_id);
+        return;
+    }
+    u16 total_len = (u16)desc[2] | ((u16)desc[3] << 8);
+    u8 config_val = desc[5];
+    if (total_len < 9 || total_len > 512)
+    {
+        kprintf("xhci: slot %u invalid config length %u\n", slot_id, total_len);
+        return;
+    }
+    if (!xhci_control_xfer(dev, 0x80, 6, (USB_DESC_CONFIG << 8) | 0, 0, total_len, desc))
     {
         kprintf("xhci: GET_DESCRIPTOR(Config) failed slot %u\n", slot_id);
         return;
     }
 
-    u16 total_len = (u16)desc_buf[2] | ((u16)desc_buf[3] << 8);
-    if (total_len > 256)
-        total_len = 256;
-    if (!xhci_control_xfer(dev, 0x80, 6, (2U << 8) | 0, 0, total_len, desc_buf))
-    {
-        kprintf("xhci: full GET_DESCRIPTOR(Config) failed slot %u\n", slot_id);
-        return;
-    }
+    kprintf("xhci: slot %u VID=0x%x PID=0x%x class=%u mps=%u%s\n",
+            slot_id, id_vid, id_pid, dev_class, mps,
+            route ? " behind-hub" : "");
 
-    u8 config_val = desc_buf[5];
-
-    // USB Audio Class 1.0 devices are handled by a separate isochronous path.
-    if (xhci_setup_audio(dev, desc_buf, total_len, config_val))
-        return;
-
-    // Parse descriptors for bInterfaceClass == 0x03 (HID), bInterfaceSubClass == 0x01 (Boot)
+    bool is_hub = (dev_class == 0x09);
     bool found_hid = false;
     u8 cur_iface = 0, cur_proto = 0;
+    u8 hub_mtt2 = 0;
 
     for (u16 off = 0; off + 2 <= total_len;)
     {
-        u8 dlen = desc_buf[off];
-        u8 dtype = desc_buf[off + 1];
+        u8 dlen = desc[off];
+        u8 dtype = desc[off + 1];
         if (dlen < 2 || off + dlen > total_len)
             break;
 
-        if (dtype == 4 && dlen >= 9) // Interface Descriptor
+        if (dtype == 4 && dlen >= 9) // Interface descriptor
         {
-            if (desc_buf[off + 5] == 0x03 && desc_buf[off + 6] == 0x01 &&
-                (desc_buf[off + 7] == 1 || desc_buf[off + 7] == 2))
+            u8 cls = desc[off + 5];
+            u8 sub = desc[off + 6];
+            u8 proto = desc[off + 7];
+            if (cls == 0x09)
             {
-                cur_iface = desc_buf[off + 2];
-                cur_proto = desc_buf[off + 7];
+                is_hub = true;
+                hub_mtt2 = (proto == 2) ? 1 : 0;
+            }
+            if (cls == 0x03 && sub == 0x01 && (proto == 1 || proto == 2))
+            {
+                cur_iface = desc[off + 2];
+                cur_proto = proto;
                 found_hid = true;
             }
             else if (found_hid)
@@ -801,31 +1164,47 @@ static void xhci_setup_hid_device(u8 port_idx, u8 speed)
                 break;
             }
         }
-        else if (dtype == 5 && dlen >= 7 && found_hid) // Endpoint Descriptor
+        else if (dtype == 5 && dlen >= 7 && found_hid) // Endpoint descriptor
         {
-            u8 ep_addr = desc_buf[off + 2];
-            u8 ep_attr = desc_buf[off + 3];
+            u8 ep_addr = desc[off + 2];
+            u8 ep_attr = desc[off + 3];
             if ((ep_addr & 0x80U) && ((ep_attr & 0x03U) == 3)) // Interrupt IN
             {
                 u8 ep_num = ep_addr & 0x0FU;
                 dev->iface_num = cur_iface;
                 dev->protocol = cur_proto;
-                dev->intr_ep_num = ep_num * 2 + 1; // xHCI Device Context Index (DCI)
-                dev->intr_mps = (u16)desc_buf[off + 4] | ((u16)desc_buf[off + 5] << 8);
-                dev->intr_interval = desc_buf[off + 6];
+                dev->intr_ep_num = ep_num * 2 + 1;
+                dev->intr_mps = (u16)desc[off + 4] | ((u16)desc[off + 5] << 8);
+                dev->intr_interval = desc[off + 6];
                 break;
             }
         }
         off += dlen;
     }
 
-    if (!found_hid || dev->intr_ep_num == 0)
+    if (is_hub)
     {
-        kprintf("xhci: slot %u is not a HID Boot device (class=0x%x)\n", slot_id, desc_buf[14]);
+        if (!xhci_control_xfer(dev, 0x00, 9, config_val, 0, 0, NULL))
+        {
+            kprintf("xhci: hub slot %u SET_CONFIGURATION failed\n", slot_id);
+            return;
+        }
+        xhci_setup_hub(dev, slot_id, port_idx, speed, hub_mtt2 ? 1 : 0, tier,
+                       route, tt_slot, tt_port, tt_mtt, tt_ttt);
         return;
     }
 
-    // SET_CONFIGURATION(config_val) and SET_PROTOCOL(0 = Boot Protocol), and SET_IDLE(0)
+    if (xhci_setup_audio(dev, desc, total_len, config_val))
+        return;
+
+    if (!found_hid || dev->intr_ep_num == 0)
+    {
+        kprintf("xhci: slot %u is not a supported HID device (class=0x%x)\n",
+                slot_id, dev_class);
+        return;
+    }
+
+    // SET_CONFIGURATION, SET_PROTOCOL(boot) and SET_IDLE(0)
     if (!xhci_control_xfer(dev, 0x00, 9, config_val, 0, 0, NULL))
     {
         kprintf("xhci: SET_CONFIGURATION failed slot %u\n", slot_id);
@@ -836,22 +1215,24 @@ static void xhci_setup_hid_device(u8 port_idx, u8 speed)
     if (!xhci_control_xfer(dev, 0x21, 10, 0, dev->iface_num, 0, NULL))
         kprintf("xhci: SET_IDLE failed slot %u\n", slot_id);
 
-    // Configure Interrupt IN Endpoint via Configure Endpoint Command
-    for (usize i = 0; i < 2048; i++)
-        in_ctx[i] = 0;
-
+    // Configure the Interrupt IN endpoint. The Slot Context carries the TT
+    // fields again for split transactions.
+    zero_page(in_ctx);
+    icc = (u32 *)in_ctx;
     icc[1] = (1U << 0) | (1U << dev->intr_ep_num);
-    sc[0] = ((u32)dev->intr_ep_num << 27) | ((u32)speed << 20);
-    sc[1] = ((u32)(port_idx + 1) << 16);
+
+    sc = (u32 *)(in_ctx + xhci.ctx_size);
+    xhci_fill_slot_ctx(sc, port_idx, dev->speed, dev->intr_ep_num,
+                       route, tt_slot, tt_port, tt_mtt, tt_ttt);
 
     u8 interval = xhci_convert_interval(dev->intr_interval, speed);
     u32 *iep = (u32 *)(in_ctx + (u32)(dev->intr_ep_num + 1) * xhci.ctx_size);
     iep[0] = ((u32)interval << 16);
-    iep[1] = ((u32)dev->intr_mps << 16) | (7U << 3) | (3U << 1); // EP Type = Interrupt IN (7)
+    iep[1] = ((u32)dev->intr_mps << 16) | (7U << 3) | (3U << 1); // Interrupt IN
     u64 iring_pa = V2P((u64)dev->intr_ring) | 1ULL;
     iep[2] = (u32)iring_pa;
     iep[3] = (u32)(iring_pa >> 32);
-    iep[4] = 16 | ((u32)dev->intr_mps << 16); // Average TRB length + Max ESIT payload
+    iep[4] = 16 | ((u32)dev->intr_mps << 16);
 
     if (!xhci_send_cmd(V2P((u64)in_ctx), 0,
                        TRB_TYPE(TRB_TYPE_CONFIG_EP) | ((u32)slot_id << 24),
@@ -862,9 +1243,10 @@ static void xhci_setup_hid_device(u8 port_idx, u8 speed)
     }
 
     dev->active = true;
-    kprintf("xhci: enumerated USB HID %s on port %u (slot %u, dci %u, mps=%u)\n",
+    kprintf("xhci: enumerated USB HID %s on port %u (slot %u, dci %u, mps=%u)%s\n",
             dev->protocol == 1 ? "Keyboard" : "Mouse",
-            dev->port_id, slot_id, dev->intr_ep_num, dev->intr_mps);
+            dev->port_id, slot_id, dev->intr_ep_num, dev->intr_mps,
+            route ? (tt_slot ? " behind-hub via TT" : " behind-hub") : "");
 
     u32 xfer_len = dev->intr_mps ? dev->intr_mps : 8;
     ring_enqueue(dev->intr_ring, &dev->intr_enq, &dev->intr_ccs,
@@ -872,6 +1254,7 @@ static void xhci_setup_hid_device(u8 port_idx, u8 speed)
                  TRB_TYPE(TRB_TYPE_NORMAL) | TRB_ISP | TRB_IOC);
     ring_doorbell(dev->slot_id, dev->intr_ep_num);
 }
+
 
 bool xhci_init(void)
 {
@@ -900,6 +1283,7 @@ bool xhci_init(void)
             xhci.max_slots, xhci.max_ports, xhci.ctx_size);
 
     xhci_handoff_bios(hccparams1);
+    xhci_detect_protocols(hccparams1);
 
     // Halt controller (USBCMD.RS = 0) and wait for USBSTS.HCH == 1
     u32 cmd = device_get_u32(xhci.op_base + XHCI_OP_USBCMD);
@@ -989,55 +1373,69 @@ bool xhci_init(void)
             delay_ms(20);
             sc = device_get_u32(xhci.op_base + XHCI_OP_PORTSC(p));
         }
-        if (sc & PORTSC_CCS)
+        if (!(sc & PORTSC_CCS))
+            continue;
+
+        u8 speed = (u8)((sc & PORTSC_SPEED_MASK) >> PORTSC_SPEED_SHIFT);
+        bool is_usb2 = !xhci.protocol_caps || xhci.port_usb2[p] != 0;
+        kprintf("xhci: port %u connected (PORTSC=0x%x, speed=%u%s)\n",
+                p + 1, sc, speed, is_usb2 ? ", usb2" : ", usb3");
+
+        if (is_usb2)
         {
-            u8 speed = (u8)((sc & PORTSC_SPEED_MASK) >> PORTSC_SPEED_SHIFT);
-            kprintf("xhci: port %u connected (PORTSC=0x%x, speed=%u)\n", p + 1, sc, speed);
+            // Circle's CXHCIRootPort::Initialize() resets every USB 2.0 root
+            // port unconditionally: set PR and keep PED cleared.
+            u32 rst = (sc | PORTSC_PR) & ~PORTSC_PED;
+            device_put_u32(xhci.op_base + XHCI_OP_PORTSC(p), rst);
 
-            if (!(sc & PORTSC_PED))
+            // Wait until the controller clears PR (reset complete).
+            for (int w = 0; w < 200; w++)
             {
-                // USB 2.0 port requires Port Reset (PR) before it enters Enabled state
-                u32 rst = (sc & PORTSC_PRESERVE_MASK) | PORTSC_PR;
-                device_put_u32(xhci.op_base + XHCI_OP_PORTSC(p), rst);
-
-                // Wait until the controller clears PR (reset complete).
-                for (int w = 0; w < 100; w++)
-                {
-                    sc = device_get_u32(xhci.op_base + XHCI_OP_PORTSC(p));
-                    if (!(sc & PORTSC_PR))
-                        break;
-                    delay_ms(1);
-                }
-
-                if (sc & PORTSC_PRC)
-                    device_put_u32(xhci.op_base + XHCI_OP_PORTSC(p),
-                                   (sc & PORTSC_PRESERVE_MASK) | PORTSC_PRC);
-
                 sc = device_get_u32(xhci.op_base + XHCI_OP_PORTSC(p));
-                speed = (u8)((sc & PORTSC_SPEED_MASK) >> PORTSC_SPEED_SHIFT);
-
-                // SuperSpeed links must reach U0 before the device is addressed.
-                if (speed == 4)
-                {
-                    for (int w = 0; w < 100; w++)
-                    {
-                        sc = device_get_u32(xhci.op_base + XHCI_OP_PORTSC(p));
-                        if (((sc & PORTSC_PLS_MASK) >> PORTSC_PLS_SHIFT) == PORTSC_PLS_U0)
-                            break;
-                        delay_ms(1);
-                    }
-                }
-
-                // Give the device time to settle after reset (Circle uses 100 ms).
-                delay_ms(100);
-                sc = device_get_u32(xhci.op_base + XHCI_OP_PORTSC(p));
-                speed = (u8)((sc & PORTSC_SPEED_MASK) >> PORTSC_SPEED_SHIFT);
+                if (!(sc & PORTSC_PR))
+                    break;
+                delay_ms(1);
             }
+            if (sc & PORTSC_PRC)
+                device_put_u32(xhci.op_base + XHCI_OP_PORTSC(p),
+                               (sc | PORTSC_PRC) & ~PORTSC_PED);
 
-            if (sc & PORTSC_PED)
+            // Wait for the port to become enabled.
+            for (int w = 0; w < 100; w++)
             {
-                xhci_setup_hid_device(p, speed);
+                sc = device_get_u32(xhci.op_base + XHCI_OP_PORTSC(p));
+                if (sc & PORTSC_PED)
+                    break;
+                delay_ms(1);
             }
+        }
+        else
+        {
+            // USB 3.x links train automatically. Do NOT write PR here; just
+            // wait until the link reaches U0, like Circle's WaitForU0State().
+            for (int w = 0; w < 100; w++)
+            {
+                sc = device_get_u32(xhci.op_base + XHCI_OP_PORTSC(p));
+                if ((sc & PORTSC_PED) &&
+                    (((sc & PORTSC_PLS_MASK) >> PORTSC_PLS_SHIFT) == PORTSC_PLS_U0))
+                    break;
+                delay_ms(1);
+            }
+        }
+
+        // Circle delays 100 ms after reset before addressing the device.
+        delay_ms(100);
+        sc = device_get_u32(xhci.op_base + XHCI_OP_PORTSC(p));
+
+        speed = (u8)((sc & PORTSC_SPEED_MASK) >> PORTSC_SPEED_SHIFT);
+        if (sc & PORTSC_PED)
+        {
+            xhci_enumerate_device(p, speed, 0, 0, 0, 0, 0, 0);
+        }
+        else
+        {
+            kprintf("xhci: port %u not enabled (PORTSC=0x%x, speed=%u)\n",
+                    p + 1, sc, speed);
         }
     }
 
@@ -1106,19 +1504,25 @@ void xhci_poll(void)
 
                     if (sc & PORTSC_CCS)
                     {
-                        // Device attached: issue Port Reset (PR) if not yet enabled
-                        if (!(sc & PORTSC_PED))
+                        bool is_usb2 = !xhci.protocol_caps || xhci.port_usb2[p] != 0;
+
+                        // USB2 ports need a software reset. USB3 links train by
+                        // themselves; writing PR there is wrong (Circle waits
+                        // for U0 instead).
+                        if (!(sc & PORTSC_PED) && is_usb2)
                         {
                             u32 rst = (sc & PORTSC_PRESERVE_MASK) | PORTSC_PR;
                             device_put_u32(xhci.op_base + XHCI_OP_PORTSC(p), rst);
                         }
-                        else
+                        else if (sc & PORTSC_PED)
                         {
-                            // Port Reset completed (PRC -> PED=1): enumerate device
+                            // Port Reset completed (PRC -> PED=1): enumerate device.
                             bool already_active = false;
                             for (u32 i = 0; i < XHCI_MAX_SLOTS; i++)
                             {
                                 if (xhci.hid_devs[i].active && xhci.hid_devs[i].port_id == port_id)
+                                    already_active = true;
+                                if (xhci.hubs[i].active && xhci.hubs[i].port_id == port_id)
                                     already_active = true;
                             }
                             if (!already_active)
@@ -1128,7 +1532,7 @@ void xhci_poll(void)
                                 delay_ms(100);
                                 sc = device_get_u32(xhci.op_base + XHCI_OP_PORTSC(p));
                                 u8 speed = (u8)((sc & PORTSC_SPEED_MASK) >> PORTSC_SPEED_SHIFT);
-                                xhci_setup_hid_device(p, speed);
+                                xhci_enumerate_device(p, speed, 0, 0, 0, 0, 0, 0);
                             }
                         }
                     }

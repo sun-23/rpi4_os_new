@@ -67,7 +67,7 @@ u32 mbox_get_clock_rate(u32 clock_id)
     buf[1] = MBOX_REQUEST;
     buf[2] = TAG_GET_CLOCK_RATE;
     buf[3] = 8;
-    buf[4] = 8;
+    buf[4] = 4; // request parameter: clock_id
     buf[5] = clock_id;
     buf[6] = 0;
     buf[7] = TAG_LAST;
@@ -84,7 +84,7 @@ bool mbox_notify_xhci_reset(u32 bdf_addr)
     buf[1] = MBOX_REQUEST;
     buf[2] = TAG_NOTIFY_XHCI_RESET;
     buf[3] = 4;
-    buf[4] = 4;
+    buf[4] = 4; // request parameter: BDF
     buf[5] = bdf_addr; // (bus << 20) | (dev << 15) | (fn << 12) = 0x00100000
     buf[6] = TAG_LAST;
     buf[7] = 0;

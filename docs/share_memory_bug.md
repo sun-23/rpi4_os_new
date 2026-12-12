@@ -262,7 +262,7 @@ Build and boot QEMU headless:
 ```sh
 make kernel
 tools/qemu/bin/qemu-system-aarch64 -M raspi4b -cpu cortex-a72 -m 2G -smp 4 \
-  -kernel build/kernel8.img -dtb bcm2711-rpi-4-b.dtb \
+  -kernel build/kernel.img -dtb bcm2711-rpi-4-b.dtb \
   -drive file=build/sd.img,if=sd,format=raw \
   -device qemu-xhci,bus=pcie.1,id=xhci,msi=off,msix=off \
   -device usb-kbd,bus=xhci.0,id=k1 \

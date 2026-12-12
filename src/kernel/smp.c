@@ -32,11 +32,22 @@ void smp_init(void)
 
     for (usize id = 1; id < NCPU; id++)
     {
+        // Do not hang the whole boot on a secondary core that the firmware
+        // failed to release; core 0 can still run the desktop.
+        u64 start = get_timestamp();
+        u64 timeout = get_clock_frequency(); // ~1 second
         while (!cpu_online[id])
         {
+            if (get_timestamp() - start > timeout)
+            {
+                kprintf("smp: core %llu did not come online, continuing on core 0\n",
+                        (u64)id);
+                break;
+            }
             arch_yield();
         }
-        kprintf("smp: core %llu online\n", (u64)id);
+        if (cpu_online[id])
+            kprintf("smp: core %llu online\n", (u64)id);
     }
 }
 

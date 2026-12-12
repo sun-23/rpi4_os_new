@@ -4,10 +4,38 @@
 #include "mbox.h"
 #include "printf.h"
 #include "spinlock.h"
+#include "string.h"
 #include "vm.h"
 
 #define SDHCI_EMMC2_BASE P2V(0xFE340000ULL)
 #define SDHCI_SDIO_BASE P2V(0xFE300000ULL)
+
+#ifdef EMBEDDED_SD
+// Self-contained boot: the build links a complete, valid FAT32 disk image
+// here, so the kernel does not need the SD card or any extra boot files.
+extern const u8 _binary_embedded_payload_start[];
+extern const u8 _binary_embedded_payload_end[];
+
+static bool emmc_embedded_mode;
+
+void emmc_use_embedded_image(void)
+{
+    emmc_embedded_mode = true;
+}
+
+static bool emmc_read_embedded(u32 lba, u32 count, void *buf)
+{
+    u64 off = (u64)lba * SECTOR_SIZE;
+    u64 bytes = (u64)count * SECTOR_SIZE;
+    u64 total = (u64)(_binary_embedded_payload_end - _binary_embedded_payload_start);
+
+    if (off > total || bytes > total - off)
+        return false;
+
+    memcpy(buf, _binary_embedded_payload_start + off, (usize)bytes);
+    return true;
+}
+#endif
 
 // Selected at runtime by emmc_init(): EMMC2 on Pi 4, or the legacy
 // EMMC/SDIO controller when EMMC2 is not present (e.g. QEMU).
@@ -450,6 +478,15 @@ static bool emmc_try_init(u64 base)
 
 bool emmc_init(void)
 {
+#ifdef EMBEDDED_SD
+    if (emmc_embedded_mode)
+    {
+        kprintf("emmc: using embedded payload image (%llu bytes)\n",
+                (u64)(_binary_embedded_payload_end - _binary_embedded_payload_start));
+        return true;
+    }
+#endif
+
     initlock(&emmc_lock, "emmc2");
 
     // Pi 4 uses the dedicated EMMC2 controller. Select it before the first
@@ -476,6 +513,11 @@ bool emmc_init(void)
 
 bool emmc_read_blocks(u32 lba, u32 count, void *buf)
 {
+#ifdef EMBEDDED_SD
+    if (emmc_embedded_mode)
+        return emmc_read_embedded(lba, count, buf);
+#endif
+
     if (count == 0)
         return true;
 
@@ -552,6 +594,11 @@ out:
 
 bool emmc_write_blocks(u32 lba, u32 count, const void *buf)
 {
+#ifdef EMBEDDED_SD
+    if (emmc_embedded_mode)
+        return false; // embedded payload is read-only
+#endif
+
     if (count == 0)
         return true;
 

@@ -19,6 +19,7 @@
 #define UART0_ICR (UART0_BASE + 0x44)
 
 void uart_init(void);
+void uart_enable_mini(void);
 void uart_putc(char c);
 void uart_puts(const char *s);
 

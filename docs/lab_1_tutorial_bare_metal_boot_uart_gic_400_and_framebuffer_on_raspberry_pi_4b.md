@@ -15,7 +15,7 @@ By the end of Lab 1, the kernel:
 ```text
 .
 ├── Makefile
-├── build/                 # Auto-generated object files, kernel8.elf, kernel8.img
+├── build/                 # Auto-generated object files, kernel8.elf, kernel.img
 └── src/
     ├── linker.ld          # Memory layout and per-CPU boot stack reservation
     ├── kernel/
@@ -41,7 +41,7 @@ When compiling bare-metal AArch64 code before the MMU (`SCTLR_EL1.M`) is enabled
 
 ## 2. Linker Layout (`src/linker.ld`)
 
-The Raspberry Pi 4B 64-bit bootloader (`start4.elf`) loads `kernel8.img` at physical address **`0x80000`**.
+The Raspberry Pi 4B 64-bit bootloader (`start4.elf`) loads `kernel8.img` at physical address **`0x80000`** (`make` produces the raw kernel as `build/kernel.img`; `make image` copies it into the boot partition as `kernel8.img`).
 
 ```ld
 ENTRY(_start)
@@ -159,15 +159,16 @@ xv6-rpi4: GIC-400 & 100Hz timer online
 ```
 
 ### Running on Physical Raspberry Pi 4B Hardware
-1. Format a microSD card as **FAT32** and copy `start4.elf`, `fixup4.dat`, and `build/kernel8.img`.
-2. Create `config.txt` on the boot partition:
+1. Run `make image` to build `build/sd.img` (kernel, `config.txt`, DTB and user programs in one FAT32 image). Put `start4.elf` and `fixup4.dat` in `firmware/` first; see `docs/realhardware.md`.
+2. Flash `build/sd.img` with Raspberry Pi Imager (*Use custom*). The included `config.txt` is:
    ```ini
    arm_64bit=1
    kernel=kernel8.img
+   device_tree=bcm2711.dtb
    enable_uart=1
    dtoverlay=disable-bt
    init_uart_clock=48000000
-   arm_gic=1
+   enable_gic=1
    hdmi_force_hotplug=1
    ```
 3. Wire a **3.3V** USB-to-TTL adapter to **Pin 6 (`GND`)**, **Pin 8 (`GPIO 14 / TXD0` → Adapter `RX`)**, and **Pin 10 (`GPIO 15 / RXD0` → Adapter `TX`)**, and connect micro-HDMI to **`HDMI0`** (adjacent to the USB-C power port).

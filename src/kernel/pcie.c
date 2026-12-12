@@ -117,25 +117,26 @@ bool pcie_init(void)
     device_put_u32(PCIE_BASE + PCIE_MISC_HARD_PCIE_HARD_DEBUG, dbg);
     delay_ms(10);
 
-    // 4. Configure Inbound DMA Window (RC_BAR2): PCIe 0x0 .. 0xFFFFFFFF -> ARM RAM 0x0
-    // Size encoding 0x11 = 4 GB (2^(17 + 15)). This is the DMA window used by
-    // the VL805 to reach DCBAA, command/event rings and transfer buffers.
+    // 4. Configure Inbound DMA Window (RC_BAR2): PCIe 0x0 .. 0xBFFFFFFF -> ARM RAM.
+    // The Pi 4 DTB advertises a 3 GB inbound dma-range (0x0..0xC0000000); using
+    // 4 GB here would swallow the outbound BAR0 window at 0xC0000000 and make
+    // xHCI MMIO reads come back as inbound memory (USB dead on real hardware).
     device_put_u32(PCIE_BASE + PCIE_MISC_RC_BAR1_CONFIG_LO, 0);
-    device_put_u32(PCIE_BASE + PCIE_MISC_RC_BAR2_CONFIG_LO, 0x11U);
+    device_put_u32(PCIE_BASE + PCIE_MISC_RC_BAR2_CONFIG_LO, 0x10U);
     device_put_u32(PCIE_BASE + PCIE_MISC_RC_BAR2_CONFIG_HI, 0);
     device_put_u32(PCIE_BASE + PCIE_MISC_RC_BAR3_CONFIG_LO, 0);
 
     u32 mctrl = device_get_u32(PCIE_BASE + PCIE_MISC_MISC_CTRL);
     mctrl &= ~(PCIE_MISC_CTRL_SCB0_SIZE_MASK | (3U << 20));
-    mctrl |= (0x11U << PCIE_MISC_CTRL_SCB0_SIZE_SHIFT) |
+    mctrl |= (0x10U << PCIE_MISC_CTRL_SCB0_SIZE_SHIFT) |
              PCIE_MISC_CTRL_MAX_BURST_128 |
              PCIE_MISC_CTRL_SCB_ACCESS_EN |
              PCIE_MISC_CTRL_CFG_READ_UR_MODE;
     device_put_u32(PCIE_BASE + PCIE_MISC_MISC_CTRL, mctrl);
 
     // 5. Configure Outbound Memory Window 0:
-    // Maps CPU physical 0x600000000 .. 0x6000FFFFF (1 MB) -> PCIe 0xF8000000 .. 0xF80FFFFF
-    // so P2V(0x600000000) maps 1:1 to VL805 BAR0 (0xF8000000)!
+    // Maps CPU physical 0x600000000 .. 0x6000FFFFF (1 MB) -> PCIe 0xC0000000,
+    // just above the 3 GB inbound window, so P2V(0x600000000) reaches VL805 BAR0.
     u32 cpu_base_mb = (u32)(PCIE_MMIO_BASE / 0x100000ULL);
     u32 cpu_limit_mb = (u32)((PCIE_MMIO_BASE + PCIE_MMIO_SIZE - 1ULL) / 0x100000ULL);
     device_put_u32(PCIE_BASE + PCIE_MISC_CPU_2_PCIE_MEM_WIN0_BASE_LIMIT,
@@ -237,8 +238,11 @@ bool pcie_init(void)
     //     Keep legacy INTx enabled (bit 10 = 0).
     pci_cfg_write32(VL805_BUS, VL805_DEV, VL805_FN, 0x10, VL805_BAR0_PCI_ADDR);
     pci_cfg_write32(VL805_BUS, VL805_DEV, VL805_FN, 0x14, 0);
+    // 64-byte cache line, matching Circle's enable_device().
+    pci_cfg_write32(VL805_BUS, VL805_DEV, VL805_FN, 0x0C, 64U / 4U);
     u32 cmd = pci_cfg_read32(VL805_BUS, VL805_DEV, VL805_FN, 0x04);
-    pci_cfg_write32(VL805_BUS, VL805_DEV, VL805_FN, 0x04, (cmd & ~(1U << 10)) | 0x06U);
+    pci_cfg_write32(VL805_BUS, VL805_DEV, VL805_FN, 0x04,
+                    (cmd & ~(1U << 10)) | 0x06U | 0x40U | 0x100U);
 
     // 11. Ensure the endpoint advertises INTA. Circle's xHCI driver uses
     //     PCIe legacy INTA (GIC SPI 143 / INTID 175) on the Pi 4.

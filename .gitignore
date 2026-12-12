@@ -2,6 +2,7 @@
 /build/usr
 /build/doom
 /build/tmp
+/build/embed/kernel
 /tools/qemu
 
 # Doom WADs are large data files; keep them out of git.
@@ -9,3 +10,15 @@
 /third_party/doomgeneric/DOOM.WAD
 *.wad
 /third_party/doomgeneric/doomgeneric/build
+
+.pydeps
+
+/this_is_inside_sd_card
+/hongqin_li/rpi-os
+/circle
+
+Photo.HEIC
+photo.heif
+photo.jpg
+
+config-pi-os.txt

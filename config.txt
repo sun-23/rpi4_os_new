@@ -1,6 +1,9 @@
 arm_64bit=1
 kernel=kernel8.img
+device_tree=bcm2711.dtb
 enable_uart=1
 init_uart_clock=48000000
-arm_gic=1
+enable_gic=1
 hdmi_force_hotplug=1
+hdmi_mode=82
+hdmi_group=2

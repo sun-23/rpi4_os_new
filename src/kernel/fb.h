@@ -24,6 +24,10 @@ void fb_fill_rect(u32 x, u32 y, u32 w, u32 h, u32 argb);
 void fb_flush_rect(u32 x, u32 y, u32 w, u32 h);
 void fb_flush_all(void);
 void fb_draw_test_pattern(void);
+// Fill the whole visible screen (and the second scanout half when present).
+void fb_clear(u32 argb);
+// Paint the whole screen in a stage colour as a boot progress indicator.
+void fb_boot_stage(u32 stage);
 const Framebuffer *fb_get_info(void);
 
 // Page flip between the two halves of a double-height virtual framebuffer,
