@@ -1,1 +1,2 @@
-file system create file still not work (testfat.elf, save screen.bmp)
+file system create file still not work (testfat.elf, save screen.bmp),
+the serial and terminal is share console input making bug.
