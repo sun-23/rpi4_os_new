@@ -2,7 +2,7 @@ Running your `xv6-rpi4` kernel on physical **Raspberry Pi 4B (BCM2711)** hardwar
 
 ---
 
-## 1. Building a Flashable SD Image
+## 1. Building a Flashable SD Image (not working now)
 
 You do not concatenate the kernel and the filesystem. A Pi SD card is a normal
 disk image with an MBR partition table and a FAT32 boot partition, so the
@@ -24,7 +24,20 @@ Flash **`build/sd.img`** with Raspberry Pi Imager: *Choose OS → Use custom →
 select `build/sd.img` → choose the microSD card → Write*. You do not need to
 format the card first; Imager writes the partition table and FAT32 filesystem.
 
-### Method B: replace files in a normal Pi OS image
+
+# bug
+```
+emmc2: SD card ready (RCA=0x5048, SDHC/SDXC)                                    
+emmc: using EMMC2 base 0xffff0000fe340000                                       
+fat32: failed to read sector 0                                                  
+                                                                                
+[KERNEL PANIC] cpu=1 at src/kernel/main.c:37                                    
+  ESR_EL1 = 0x0                                                                 
+  FAR_EL1 = 0x0                                                                 
+  ELR_EL1 = 0xffff00000008cd10   
+```
+
+### Method B: replace files in a normal Pi OS image (not tested)
 
 If the custom image still hangs at the rainbow splash, use a stock Raspberry Pi
 OS image as the known-good boot environment (valid MBR/FAT32, matching
@@ -43,7 +56,7 @@ firmware. Because the stock image includes the overlays, `config-pi-os.txt`
 (copied as `config.txt`) can enable `dtoverlay=disable-bt` so PL011 appears on
 GPIO 14/15 at 115200 baud.
 
-### Method C: single self-contained kernel8.img (recommended)
+### Method C: single self-contained kernel8.img (not tested)
 
 `make embed` builds `build/embed/kernel8.img`, which contains the kernel **and**
 a complete valid FAT32 payload (all user ELFs + `DOOM.ELF`/`DOOM1.WAD`) embedded
@@ -61,6 +74,7 @@ use `config-pi-os.txt` (no `device_tree=` line, so the stock
 repo `config.txt` onto a stock image: it points at `bcm2711.dtb`, which only
 exists in our own images.
 
+## Embed image (tested work!)
 If Windows cannot see the card's FAT32 boot partition, build a complete
 flashable image instead:
 
@@ -69,7 +83,7 @@ make embed-image
 ```
 
 This produces `build/embed/sd.img` (~48 MB: firmware + `config.txt` + DTB +
-self-contained `kernel8.img`). Flash it with Raspberry Pi Imager → *Use custom*.
+self-contained `kernel8.img`). Flash it(`build/embed/sd.img`) with Raspberry Pi Imager → *Use custom*.
 
 How it works:
 
@@ -139,11 +153,20 @@ Open your host serial terminal at **`115200 8N1`** with hardware flow control di
 
 The embedded image also initialises the BCM2711 **AUX mini UART** on GPIO14/15 (ALT5) after PCIe setup, so this log works even without `dtoverlay=disable-bt`; it prints the final `fb:` geometry and every later `init:`/`compositor:` line.
 
+[https://raspberry.tips/en/raspberrypi-tutorials/raspberry-pi-console-cable-usb-serial]
+On macOS the adapter appears as /dev/cu.usbserial-XXXX or similar. Connect directly with the built-in screen command:
+Find the exact device name with: 
+```bash 
+ls /dev/cu.*
+```
+
+On Linux the adapter typically appears as /dev/ttyUSB0. If screen isn’t installed (Raspberry Pi OS Lite, for example, doesn’t ship it), install it on Debian, Ubuntu or Raspberry Pi OS with:
+
 ```bash
 # Linux / macOS
 screen /dev/ttyUSB0 115200
 # or
-minicom -b 115200 -o -D /dev/ttyUSB0
+minicom -b 115200 -o -D /dev/cu.usbserial-XXXX
 
 ```
 
@@ -184,7 +207,12 @@ In `src/kernel/boot.S`, initialize `SCTLR_EL1` to `0` (MMU off, caches off, alig
 * **RGB test pattern stays / hangs right after it:** use `enable_gic=1` (**not** `arm_gic=1`). On a stock Pi OS boot partition do not set `device_tree=bcm2711.dtb` (that file only exists in our images); let the stock `bcm2711-rpi-4-b.dtb` load so the firmware enables the GIC-400. `smp_init()` times out after ~1 s and continues on core 0 instead of hanging.
 * **Boot progress:** after `fb_init()` the kernel mirrors its `kprintf` log to the HDMI framebuffer (5x7 font) until the compositor starts, and draws a small coloured square in the top-right: **red** = GIC, **green** = SMP, **blue** = USB, **yellow** = PCIe/xHCI, **magenta** = init thread created. The on-screen log now shows the `pcie:`/`xhci:` lines, which is the first thing to read if USB is dead.
 * **Purplish-red tint / swapped colours:** the firmware pixel order is BGR (`SET_PIXEL_ORDER=0`) because all colours are `0xAARRGGBB`. Setting RGB swaps red and blue.
-* **USB dead while the desktop works (Pi 4):** the Pi 4 DTB advertises a **3 GB** inbound `dma-ranges` (PCIe 0x0..0xBFFFFFFF). Programming a 4 GB RC_BAR2/SCB0 (size code `0x11`) makes the controller decode the outbound VL805 BAR0 window at `0xC0000000` as inbound memory, so xHCI MMIO reads are wrong. Use size code **`0x10`** and keep the outbound window at `0xC0000000` (or Circle's `0xF8000000`). Also ensure the `NOTIFY_XHCI_RESET` property tag has request-parameter length **4** — the third mailbox tag word is the request length, not a request code.
+* **USB dead while the desktop works (Pi 4):** check these in order:
+  1. The Pi 4 DTB advertises a **3 GB** inbound `dma-ranges` (PCIe 0x0..0xBFFFFFFF). Programming a 4 GB RC_BAR2/SCB0 (size code `0x11`) makes the controller decode the outbound VL805 BAR0 window at `0xC0000000` as inbound memory, so xHCI MMIO reads are wrong. Use size code **`0x10`** and keep the outbound window at `0xC0000000` (or Circle's `0xF8000000`). Also ensure the `NOTIFY_XHCI_RESET` property tag has request-parameter length **4** — the third mailbox tag word is the request length, not a request code.
+  2. If `xhci: ... CRCR hi=0x0 lo=0x8` appears (bit 3 `CRR` set, pointer 0) and `Enable Slot` fails with `cc=0`, the controller was reset before it was ready. `xhci_init()` must wait for `USBSTS.CNR == 0` **before** `HCRST`, then wait for `HCRST`/`CNR` to clear. The VL805 firmware is still booting for a while after the mailbox reset and ignores `USBCMD`/`CRCR`/`DCBAAP` writes while `CNR=1`.
+  3. If the on-board hub enumerates but `Address Device` fails with `cc=17` for the low-speed keyboard/mouse, the split Slot Context is wrong: `TTT` belongs only in the hub's slot context, and the hub's `Evaluate Context` must use `D0 | A0`. The log line `ctx hub=1 ports=4 ttt=3` confirms the hub context latched.
+  4. Confirm the `.dma_low` pool is non-cacheable: the boot log should print `cmd pte=... attr_idx=1 (non-cacheable)`.
+* **No serial input on the Pi 4 header:** output uses the AUX mini UART (GPIO14/15 ALT5) because Bluetooth owns PL011. Enable the mini-UART RX interrupt (`AUX_MU_IER` bit 0) and its GIC SPI 93 (`INTID 125`); `uart_handle_mini_irq()` drains it into `console_push_char()`. The serial shell is started by `init` in parallel with the compositor.
 * **No UART output & green ACT LED does not blink:** `start4.elf` could not find `kernel8.img`, `config.txt`, or `start4.elf`/`fixup4.dat` are missing. Verify the image was built with `make image`, that `firmware/` contained both firmware files, and that `kernel=kernel8.img` is spelled accurately.
 * **Garbled characters on UART:** Either `dtoverlay=disable-bt` is missing (causing Mini UART clock drift with core frequency) or `init_uart_clock=48000000` is missing from `config.txt`.
 * **Serial prints `booted at EL1`, then hangs at `fb_init`:** Ensure `hdmi_force_hotplug=1` is in `config.txt`, `mbox_buf` is 16-byte aligned (`__attribute__((aligned(16)))`), and `Kernel` image + `.bss` does not collide with VideoCore GPU memory (default GPU split leaves `0x00000000`–`0x3B400000` safe for ARM).
@@ -193,27 +221,34 @@ In `src/kernel/boot.S`, initialize `SCTLR_EL1` to `0` (MMU off, caches off, alig
 
 ## 6. Current Driver Status on Physical Pi 4B
 
-The eMMC, PCIe/xHCI, and display paths have been aligned with Circle's real-hardware sequences. After flashing a freshly generated `build/sd.img` (built with `make image`), the serial log should show:
+The eMMC, PCIe/xHCI, and display paths have been aligned with Circle's real-hardware sequences. After flashing a freshly generated **`build/embed/sd.img`** (rebuilt with **`make embed-image`**; `make embed` alone only updates `kernel8.img`), the serial log should show:
 
 ```text
-emmc: trying EMMC2 at phys 0xFE340000
-emmc2: base clock=... Hz, caps=...
-emmc2: caps=... adma2=on
-emmc2: SD card ready (RCA=..., SDHC/SDXC or SDSC)
-emmc: using EMMC2 base 0xffff0000fe340000
-fat32: mounted (...)
 pcie: link up! endpoint 01:00.0 VID=0x1106 DID=0x3483
 pcie: after xhci reset VID=0x1106 DID=0x3483
-xhci: port ... connected
+xhci: ready=1 reset_done=1 USBCMD=0x0 USBSTS=0x0
+xhci: CRCR programmed hi=0x0 lo=0x...001 (want 0x...000)
+xhci: cmd pte=... attr_idx=1 (non-cacheable)
+xhci: No-Op command ok (cc=1, ...)
+xhci: port 1 connected ...
+xhci: enumerated USB2 Hub on port 1 (... ctx hub=1 ports=4 ttt=3)
+xhci: hub slot 1 port 3 connected (status=0x303 speed=2)
 xhci: enumerated USB HID Keyboard ...
 xhci: enumerated USB HID Mouse ...
+init: starting Wayland Desktop Environment...
+xv6-rpi4 shell (type 'help' for commands)
+$
 fb: ... (cacheable)
 compositor: starting...
 ```
 
+The `xv6-rpi4 shell` prompt appears on the serial console in parallel with the desktop; serial input reaches it through the AUX mini-UART RX interrupt.
+
 Key points:
 
 * **eMMC:** The Pi 4 SD slot is EMMC2 (`0xFE340000`). If the log says `EMMC2 failed` and falls back to `0xFE300000`, the SD card will not work; investigate the EMMC2 power/clock/CMD sequence rather than the fallback. ADMA2 should normally be reported as `on`; the PIO fallback is used if the controller does not advertise it.
-* **PCIe/xHCI:** The VL805 is `VID=0x1106 DID=0x3483`. The mailbox firmware reset must run before BAR0 programming. USB interrupts use legacy **INTA** (INTID 175) on Pi 4; QEMU uses the same path in this tree. `gic_init_distributor()` explicitly sets `GICD_ICFGR` to **level-sensitive** for PCIe INTA. `xhci_ack_interrupts()` clears all set `USBSTS` sources (not only `EINT`), and `xhci_poll()` re-checks the event ring after the ACK. Missing any of these can make the mouse stop after the first click because the level interrupt is never deasserted or the press/release TRB pair is stranded.
+* **PCIe/xHCI:** The VL805 is `VID=0x1106 DID=0x3483`. The mailbox firmware reset must run before BAR0 programming. `xhci_init()` waits for `USBSTS.CNR == 0` **before** `HCRST`; skipping this makes the reset and all `CRCR`/`DCBAAP` writes disappear and leaves the command ring running at address 0 (`CRCR=0x8`). 64-bit xHCI registers are written low-dword-then-high-dword, and `CRCR` is verified after programming. The `.dma_low` pool is remapped `MT_NORMAL_NC`. USB interrupts use legacy **INTA** (INTID 175) on Pi 4; QEMU uses the same path in this tree. `gic_init_distributor()` explicitly sets `GICD_ICFGR` to **level-sensitive** for PCIe INTA. `xhci_ack_interrupts()` clears all set `USBSTS` sources (not only `EINT`), and `xhci_poll()` re-checks the event ring after the ACK. Missing any of these can make the mouse stop after the first click because the level interrupt is never deasserted or the press/release TRB pair is stranded.
+* **USB 2.0 hub & split devices:** The Pi 4 keyboard/mouse sit behind the on-board VIA Labs USB 2.0 hub on root port 1. The hub slot context must be updated with `Hub=1`, `NumberOfPorts`, `MTT` and `TTT` using `D0 | A0` Evaluate Context (readback `ctx hub=1 ports=4 ttt=3`). Low/full-speed children carry only `TTHubSlotID`/`TTPortNumber`/`MTT`; `TTT` stays 0 in the child. Writing `TTT` into the child causes `Address Device cc=17`.
+* **Serial console:** Output goes to the AUX mini UART because Bluetooth owns PL011. Serial input needs the mini-UART RX interrupt (`AUX_MU_IER`, GIC SPI 93 / INTID 125). `init` keeps `sh.elf` running on the console alongside the compositor.
 * **Display:** `fb_init()` requests a 1280×720 cacheable framebuffer. The compositor renders only the dirty rectangle into its backbuffer, copies rows with `memcpy()`, and publishes only the damage rectangle with `SYS_fb_flush`. Window drags and terminal updates repaint only their damage rectangles.
-* **SD image:** Regenerate it with `make image` after any kernel or user-space change. A card that experienced the earlier FAT32 concurrency crashes may still contain cross-linked clusters and should be reflashed or reformatted.
+* **SD image:** Regenerate the self-contained image with **`make embed-image`** (not `make embed`, which only rebuilds `kernel8.img`) after any kernel or user-space change. A card that experienced the earlier FAT32 concurrency crashes may still contain cross-linked clusters and should be reflashed or reformatted.
