@@ -8,6 +8,8 @@
 /build/sd2.img
 /build/kernel8.elf
 /build/kernel.img
+/build/boot
+/build/bcm2711.dtb
 
 # Doom WADs are large data files; keep them out of git.
 /third_party/doomgeneric/DOOM1.WAD
