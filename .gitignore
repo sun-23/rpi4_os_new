@@ -2,7 +2,8 @@
 /build/usr
 /build/doom
 /build/tmp
-/build/embed/
+/build/embed/sd.img
+/build/embed
 /tools/qemu
 /build/sd2.img
 /build/kernel8.elf
@@ -28,3 +29,4 @@ config-pi-os.txt
 
 bfg-1.15.0.jar/build/sd2.img
 /build/embed/
+build/embed/sd.img
