@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include "aarch64.h"
 #include "fbcon.h"
+#include "gic.h"
 #include "mbox.h"
 #include "uart.h"
 #include "usbhid.h"
@@ -20,12 +21,17 @@
 // firmware routes to the header by default when Bluetooth owns PL011, so it
 // gives hardware diagnostics without dtoverlay=disable-bt.
 #define AUX_BASE P2V(0xFE215000ULL)
+#define AUX_IRQ (AUX_BASE + 0x00UL)
 #define AUX_ENABLES (AUX_BASE + 0x04UL)
 #define AUX_MU_IO (AUX_BASE + 0x40UL)
+#define AUX_MU_IER (AUX_BASE + 0x44UL)
+#define AUX_MU_IIR (AUX_BASE + 0x48UL)
 #define AUX_MU_LCR (AUX_BASE + 0x4CUL)
 #define AUX_MU_LSR (AUX_BASE + 0x54UL)
 #define AUX_MU_CNTL (AUX_BASE + 0x60UL)
 #define AUX_MU_BAUD (AUX_BASE + 0x68UL)
+
+#define AUX_MU_LSR_DATA_READY (1U << 0)
 
 static bool mini_uart_ready;
 
@@ -53,7 +59,28 @@ void uart_enable_mini(void)
 
     device_put_u32(AUX_MU_LCR, 3U);  // 8-bit
     device_put_u32(AUX_MU_CNTL, 3U); // enable TX + RX
+
+    // Make serial input reach the console/shell. The PL011 UART0 pins are
+    // owned by Bluetooth, so RX on GPIO14/15 arrives on the mini UART. Its
+    // GIC SPI is 93 (INTID 125, see the /soc/serial@7e215040 DTB node).
+    while (device_get_u32(AUX_MU_LSR) & AUX_MU_LSR_DATA_READY)
+        (void)device_get_u32(AUX_MU_IO);
+    device_put_u32(AUX_MU_IER, 1U); // RX interrupt enable
+    gic_enable_irq(IRQ_MINI_UART, 0x01);
+
     mini_uart_ready = true;
+}
+
+void uart_handle_mini_irq(void)
+{
+    // Drain the RX FIFO; this deasserts the level-triggered AUX interrupt.
+    while (device_get_u32(AUX_MU_LSR) & AUX_MU_LSR_DATA_READY)
+    {
+        char c = (char)(device_get_u32(AUX_MU_IO) & 0xFFU);
+        console_push_char(c);
+    }
+    (void)device_get_u32(AUX_MU_IIR);
+    (void)device_get_u32(AUX_IRQ);
 }
 
 void uart_enable_rx_irq(void)

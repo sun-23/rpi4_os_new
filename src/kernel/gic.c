@@ -89,6 +89,11 @@ void handle_irq_c(void)
         uart_handle_irq();
     }
 
+    if (irq == IRQ_MINI_UART)
+    {
+        uart_handle_mini_irq();
+    }
+
     if (irq == IRQ_PCIE_MSI || irq == IRQ_PCIE_INTA)
     {
         if (!msi_logged)

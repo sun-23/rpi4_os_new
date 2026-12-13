@@ -25,3 +25,4 @@ void uart_puts(const char *s);
 
 void uart_enable_rx_irq(void);
 void uart_handle_irq(void);
+void uart_handle_mini_irq(void);

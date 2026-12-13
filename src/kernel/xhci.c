@@ -134,19 +134,14 @@ static struct
     bool protocol_caps;
 } xhci;
 
-static inline void device_put_u64(u64 addr, u64 val)
-{
-    *(volatile u64 *)addr = val;
-    arch_dsb_sy();
-}
-// 64-bit xHCI registers must be written with 32-bit accesses, upper dword
-// first, then the lower dword (xHCI spec 5.4.1.2). The VL805 does not handle
-// a single 64-bit store correctly: the upper-dword write clobbers the lower
-// one, which left the command ring pointer at 0 and no command ever ran.
+// 64-bit xHCI registers are written as two 32-bit accesses, lower dword then
+// upper dword, exactly like Circle's CXHCIMMIOSpace::op_write64(). The VL805
+// mishandles a single 64-bit store to these registers.
 static inline void xhci_write64(u64 addr, u64 val)
 {
-    device_put_u32(addr + 4, (u32)(val >> 32));
     device_put_u32(addr, (u32)val);
+    device_put_u32(addr + 4, (u32)(val >> 32));
+    arch_dsb_sy();
 }
 
 static inline u64 xhci_read64(u64 addr)
@@ -156,20 +151,14 @@ static inline u64 xhci_read64(u64 addr)
     return ((u64)hi << 32) | lo;
 }
 
-// Program the Command Ring Control Register. The lower dword carries the
-// ring pointer (bits 63:6) and the Run/Stop bit, the upper dword the address
-// above 32 bits. The xHCI spec says to write the upper dword first for 32-bit
-// accesses. The sequence below is low, high, low:
-//  - the VL805 drops the pointer if the upper dword is written last,
-//  - QEMU latches the ring on the upper-dword write from the current lower
-//    dword,
-// so the repeated lower write satisfies both.
+// Program the Command Ring Control Register. The lower dword carries the ring
+// pointer (bits 63:6) and the Run/Stop bit, the upper dword the address above
+// 32 bits. The xHCI spec only allows the pointer to be changed while the
+// command ring is stopped (CRCR.CRR == 0).
 static void xhci_set_cmd_ring(u64 ring_pa)
 {
     u64 crcr = ring_pa | 1ULL;
-    device_put_u32(xhci.op_base + XHCI_OP_CRCR, (u32)crcr);
-    device_put_u32(xhci.op_base + XHCI_OP_CRCR + 4, (u32)(crcr >> 32));
-    device_put_u32(xhci.op_base + XHCI_OP_CRCR, (u32)crcr);
+    xhci_write64(xhci.op_base + XHCI_OP_CRCR, crcr);
 }
 
 static void xhci_dump64(const char *name, u64 addr)
@@ -1000,20 +989,23 @@ static void xhci_enumerate_device(u8 port_idx, u8 speed, u32 route,
 // more hubs: four bits per tier, tier 0 in bits 3:0. It is required for every
 // device behind a hub, including full-speed devices on a full-speed hub.
 //
-// The transaction-translator fields (TTHubSlotID/TTPortNumber/TTT/MTT) are
-// only valid for a full/low-speed device behind a high-speed hub, where the
-// controller has to issue split transactions. For everything else they must
-// stay zero.
+// The transaction-translator fields (TTHubSlotID/TTPortNumber/MTT) are only
+// valid for a full/low-speed device behind a high-speed hub, where the
+// controller has to issue split transactions. The TTT (TT think time) field is
+// only valid in the *hub's* slot context, so it is deliberately left zero here
+// and programmed by xhci_setup_hub() with Evaluate Context. For everything
+// else all TT fields stay zero.
 static void xhci_fill_slot_ctx(u32 *sc, u8 port_idx, u8 speed, u8 entries,
                                u32 route, u8 tt_slot, u8 tt_port, u8 tt_mtt,
                                u8 tt_ttt)
 {
+    (void)tt_ttt;
     sc[0] = (route & 0xFFFFFU) | ((u32)entries << 27) | ((u32)speed << 20);
     if (tt_slot && tt_mtt)
         sc[0] |= (1U << 25); // MTT
     sc[1] = ((u32)(port_idx + 1) << 16);
     if (tt_slot)
-        sc[2] = (u32)tt_slot | ((u32)tt_port << 8) | ((u32)tt_ttt << 16);
+        sc[2] = (u32)tt_slot | ((u32)tt_port << 8);
 }
 
 // Update EP0's max packet size with Evaluate Context. Full-speed devices may
@@ -1089,7 +1081,9 @@ static void xhci_setup_hub(UsbHidDevice *hub, u8 slot_id, u8 port_idx,
         in_ctx[xhci.ctx_size + i] = out_ctx[i];
 
     u32 *icc = (u32 *)in_ctx;
-    icc[0] = 0; // no contexts dropped
+    // Circle re-evaluates the slot context with both Drop (D0) and Add (A0)
+    // set. An Add-only Evaluate Context may leave Hub/TTT unset on the VL805.
+    icc[0] = 1; // drop slot context
     icc[1] = 1; // add (update) slot context
 
     u32 *sc = (u32 *)(in_ctx + xhci.ctx_size);
@@ -1117,8 +1111,13 @@ static void xhci_setup_hub(UsbHidDevice *hub, u8 slot_id, u8 port_idx,
     xhci.hubs[slot_id - 1].mtt = mtt;
     xhci.hubs[slot_id - 1].ttt = ttt;
 
-    kprintf("xhci: enumerated USB2 Hub on port %u (slot %u, %u ports, speed=%u, mtt=%u, ttt=%u)\n",
-            port_idx + 1, slot_id, nports, speed, mtt, ttt);
+    // Confirm the controller really latched the Hub/TT slot context.
+    dma_invalidate(out_ctx, PGSIZE);
+    u32 *osc = (u32 *)out_ctx;
+    kprintf("xhci: enumerated USB2 Hub on port %u (slot %u, %u ports, speed=%u, "
+            "mtt=%u, ttt=%u, ctx hub=%u ports=%u ttt=%u)\n",
+            port_idx + 1, slot_id, nports, speed, mtt, ttt,
+            (osc[0] >> 26) & 1U, (osc[1] >> 24) & 0xFFU, (osc[2] >> 16) & 3U);
 
     // Power all downstream ports, then let them settle.
     for (u8 p = 1; p <= nports; p++)
@@ -1324,14 +1323,23 @@ static void xhci_enumerate_device(u8 port_idx, u8 speed, u32 route,
     ep0[3] = (u32)(ep0_pa >> 32);
     ep0[4] = 8;
 
-    if (!xhci_send_cmd(V2P((u64)in_ctx), 0,
-                       TRB_TYPE(TRB_TYPE_ADDRESS_DEV) | ((u32)slot_id << 24),
-                       NULL, &cc))
+    bool addr_ok = false;
+    for (int attempt = 0; attempt < 3 && !addr_ok; attempt++)
     {
-        kprintf("xhci: Address Device failed slot %u port %u (cc=%u)\n",
-                slot_id, port_idx + 1, cc);
-        return;
+        addr_ok = xhci_send_cmd(V2P((u64)in_ctx), 0,
+                                TRB_TYPE(TRB_TYPE_ADDRESS_DEV) | ((u32)slot_id << 24),
+                                NULL, &cc);
+        if (!addr_ok)
+        {
+            kprintf("xhci: Address Device failed slot %u port %u (attempt %d, cc=%u, "
+                    "sc=0x%x 0x%x 0x%x speed=%u route=0x%x tt=%u/%u)\n",
+                    slot_id, port_idx + 1, attempt + 1, cc,
+                    sc[0], sc[1], sc[2], speed, route, tt_slot, tt_port);
+            delay_ms(50);
+        }
     }
+    if (!addr_ok)
+        return;
 
     // First read 8 bytes of the device descriptor to learn bMaxPacketSize0.
     if (!xhci_control_xfer(dev, 0x80, 6, (USB_DESC_DEVICE << 8) | 0, 0, 8, desc))
@@ -1551,8 +1559,8 @@ static void xhci_low_event_probe(void)
 
     u64 ir0 = xhci.rt_base + 0x20UL;
     device_put_u32(ir0 + 0x08UL, 1);
-    device_put_u64(ir0 + 0x10UL, V2P((u64)erst));
-    device_put_u64(ir0 + 0x18UL, V2P((u64)evt));
+    xhci_write64(ir0 + 0x10UL, V2P((u64)erst));
+    xhci_write64(ir0 + 0x18UL, V2P((u64)evt));
     device_put_u32(ir0 + 0x00UL, (1U << 1) | 1U);
 
     // Clear all sticky port-change state first. PCD is already set from boot,
@@ -1627,14 +1635,20 @@ static void xhci_low_event_probe(void)
 
     // Restore the heap rings.
     device_put_u32(ir0 + 0x08UL, 1);
-    device_put_u64(ir0 + 0x10UL, V2P((u64)xhci.erst));
-    device_put_u64(ir0 + 0x18UL, V2P((u64)xhci.evt_ring));
+    xhci_write64(ir0 + 0x10UL, V2P((u64)xhci.erst));
+    xhci_write64(ir0 + 0x18UL, V2P((u64)xhci.evt_ring));
     device_put_u32(ir0 + 0x00UL, (1U << 1) | 1U);
     xhci_set_cmd_ring(V2P((u64)xhci.cmd_ring));
 }
 
 bool xhci_init(void)
 {
+    // All rings, contexts and buffers live in .dma_low. The VL805 is not
+    // coherent with the Cortex-A72 caches, so map that region Normal
+    // Non-cacheable before the controller ever touches it.
+    kvm_remap_nocache(V2P((u64)xhci_dma_pool), sizeof(xhci_dma_pool));
+    kvm_remap_nocache(V2P((u64)low_evt_probe_buf), sizeof(low_evt_probe_buf));
+
     xhci.cap_base = VL805_MMIO_KVA;
     u32 cap0 = device_get_u32(xhci.cap_base + XHCI_CAP_CAPLENGTH);
     if (cap0 == 0xFFFFFFFFU || cap0 == 0)
@@ -1663,26 +1677,46 @@ bool xhci_init(void)
     xhci_handoff_bios(hccparams1);
     xhci_detect_protocols(hccparams1);
 
-    // Halt controller (USBCMD.RS = 0) and wait for USBSTS.HCH == 1
-    u32 cmd = device_get_u32(xhci.op_base + XHCI_OP_USBCMD);
-    device_put_u32(xhci.op_base + XHCI_OP_USBCMD, cmd & ~USBCMD_RS);
-    for (int i = 0; i < 100; i++)
+    // Wait until the controller is ready before touching any register. After
+    // the VideoCore mailbox reset the VL805 firmware boots and holds
+    // USBSTS.CNR (Controller Not Ready) set; USBCMD/CRCR/DCBAAP writes are
+    // ignored while CNR is set. Skipping this wait was why the command ring
+    // ended up running at address 0 (CRCR = 0x8, CRR set, pointer 0).
+    bool hc_ready = false;
+    for (int i = 0; i < 2000; i++)
     {
-        if (device_get_u32(xhci.op_base + XHCI_OP_USBSTS) & USBSTS_HCH)
+        if (!(device_get_u32(xhci.op_base + XHCI_OP_USBSTS) & USBSTS_CNR))
+        {
+            hc_ready = true;
             break;
+        }
         delay_ms(1);
     }
 
-    // Host Controller Reset (USBCMD.HCRST = 1)
-    device_put_u32(xhci.op_base + XHCI_OP_USBCMD, USBCMD_HCRST);
-    for (int i = 0; i < 200; i++)
+    // Host Controller Reset (USBCMD.HCRST = 1), preserving the other USBCMD
+    // bits as Circle's CXHCIDevice::HWReset() does. Then wait for the reset to
+    // complete (HCRST clears) and the controller to become ready (CNR == 0).
+    u32 cmd = device_get_u32(xhci.op_base + XHCI_OP_USBCMD);
+    device_put_u32(xhci.op_base + XHCI_OP_USBCMD, cmd | USBCMD_HCRST);
+    arch_dsb_sy();
+
+    bool reset_done = false;
+    for (int i = 0; i < 2000; i++)
     {
         u32 c = device_get_u32(xhci.op_base + XHCI_OP_USBCMD);
         u32 s = device_get_u32(xhci.op_base + XHCI_OP_USBSTS);
         if ((c & USBCMD_HCRST) == 0 && (s & USBSTS_CNR) == 0)
+        {
+            reset_done = true;
             break;
+        }
         delay_ms(1);
     }
+
+    kprintf("xhci: ready=%d reset_done=%d USBCMD=0x%x USBSTS=0x%x\n",
+            hc_ready ? 1 : 0, reset_done ? 1 : 0,
+            device_get_u32(xhci.op_base + XHCI_OP_USBCMD),
+            device_get_u32(xhci.op_base + XHCI_OP_USBSTS));
 
     xhci_dump_state("after-reset:");
 
@@ -1721,7 +1755,7 @@ bool xhci_init(void)
             dma_clean(sp_arr, max_sp * sizeof(u64));
         }
     }
-    device_put_u64(xhci.op_base + XHCI_OP_DCBAAP, V2P((u64)xhci.dcbaa));
+    xhci_write64(xhci.op_base + XHCI_OP_DCBAAP, V2P((u64)xhci.dcbaa));
     dma_clean(xhci.dcbaa, PGSIZE);
 
     // Allocate shared scratch Input Context & Descriptor DMA pages
@@ -1754,12 +1788,33 @@ bool xhci_init(void)
 
     u64 ir0 = xhci.rt_base + 0x20UL;
     device_put_u32(ir0 + 0x08UL, 1);                       // ERSTSZ = 1
-    device_put_u64(ir0 + 0x10UL, V2P((u64)xhci.erst));     // ERSTBA
-    device_put_u64(ir0 + 0x18UL, V2P((u64)xhci.evt_ring)); // ERDP
+    xhci_write64(ir0 + 0x10UL, V2P((u64)xhci.erst));     // ERSTBA
+    xhci_write64(ir0 + 0x18UL, V2P((u64)xhci.evt_ring)); // ERDP
     device_put_u32(ir0 + 0x04UL, 0);                       // IMOD = 0
     device_put_u32(ir0 + 0x00UL, (1U << 1) | 1U);          // IMAN: IE=1, clear IP
 
-    xhci_set_cmd_ring(V2P((u64)xhci.cmd_ring));
+    u64 cmd_ring_pa = V2P((u64)xhci.cmd_ring);
+    xhci_set_cmd_ring(cmd_ring_pa);
+
+    // Verify that the pointer stuck. If the command ring is still running at
+    // the reset value (CRCR.CRR == 1, pointer 0) no command will ever execute.
+    u64 crcr_rd = xhci_read64(xhci.op_base + XHCI_OP_CRCR);
+    if ((crcr_rd & ~0x3FULL) != (cmd_ring_pa & ~0x3FULL))
+    {
+        // Stop the command ring first, wait for CRR to clear, then retry.
+        device_put_u32(xhci.op_base + XHCI_OP_CRCR, (u32)(crcr_rd | 2U));
+        for (int i = 0; i < 100; i++)
+        {
+            if (!(device_get_u32(xhci.op_base + XHCI_OP_CRCR) & 8U))
+                break;
+            delay_ms(1);
+        }
+        xhci_set_cmd_ring(cmd_ring_pa);
+        crcr_rd = xhci_read64(xhci.op_base + XHCI_OP_CRCR);
+    }
+    kprintf("xhci: CRCR programmed hi=0x%x lo=0x%x (want 0x%llx)\n",
+            (u32)(crcr_rd >> 32), (u32)crcr_rd,
+            (unsigned long long)cmd_ring_pa);
 
     // All DMA blocks must be inside the PCIe inbound window. Print them once
     // so a real-hardware log can prove the addresses are sane.
@@ -1771,8 +1826,12 @@ bool xhci_init(void)
     xhci_dump_pte("cmd", xhci.cmd_ring);
     xhci_dump_pte("evt", xhci.evt_ring);
 
-    // Start xHCI Controller (USBCMD.RS = 1)
-    device_put_u32(xhci.op_base + XHCI_OP_USBCMD, USBCMD_RS | USBCMD_INTE);
+    // Start xHCI Controller, matching Circle: enable interrupts first, then
+    // set RUN/STOP. Both are read-modify-write so other USBCMD bits survive.
+    device_put_u32(xhci.op_base + XHCI_OP_USBCMD,
+                   device_get_u32(xhci.op_base + XHCI_OP_USBCMD) | USBCMD_INTE);
+    device_put_u32(xhci.op_base + XHCI_OP_USBCMD,
+                   device_get_u32(xhci.op_base + XHCI_OP_USBCMD) | USBCMD_RS);
     delay_ms(50);
 
     // Report the controller state, then prove the command ring and event ring
