@@ -368,12 +368,36 @@ static bool fat32_init_locked(void)
         return false;
     }
 
+    // A card produced by tools/mkfs_sd.py has two FAT32 partitions: #1 is
+    // the boot partition (firmware, kernel8.img, config.txt, DTB, type 0x0C)
+    // and #2 is the root filesystem (type 0x0B). The firmware boots from the
+    // first partition; the kernel prefers the type-0x0B root partition and
+    // falls back to the last FAT32 partition otherwise. That keeps a
+    // single-partition image (and a stock Pi OS boot partition) working.
+    // Read the fields byte-wise: -mstrict-align and a possible SCTLR_EL1.A
+    // mean unaligned u32 loads must not be used here.
     u32 part_start = 0;
     if (mbr[510] == 0x55 && mbr[511] == 0xAA)
     {
-        u8 ptype = mbr[0x1BE + 4];
-        if (ptype == 0x0B || ptype == 0x0C)
-            part_start = *(u32 *)(mbr + 0x1BE + 8);
+        u32 root_part = 0;
+        u32 last_fat32 = 0;
+        for (int i = 0; i < 4; i++)
+        {
+            const u8 *entry = mbr + 0x1BE + i * 16;
+            u8 ptype = entry[4];
+            if (ptype != 0x0B && ptype != 0x0C)
+                continue;
+            u32 start = (u32)entry[8] | ((u32)entry[9] << 8) |
+                        ((u32)entry[10] << 16) | ((u32)entry[11] << 24);
+            u32 count = (u32)entry[12] | ((u32)entry[13] << 8) |
+                        ((u32)entry[14] << 16) | ((u32)entry[15] << 24);
+            if (start == 0 || count == 0)
+                continue;
+            if (ptype == 0x0B)
+                root_part = start;
+            last_fat32 = start;
+        }
+        part_start = root_part != 0 ? root_part : last_fat32;
     }
 
     u8 vbr[SECTOR_SIZE];

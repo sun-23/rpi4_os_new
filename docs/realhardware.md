@@ -2,79 +2,41 @@ Running your `xv6-rpi4` kernel on physical **Raspberry Pi 4B (BCM2711)** hardwar
 
 ---
 
-## 1. Building a Flashable SD Image (not working now)
+## 1. Building a Flashable SD Image
+### Two-partition image (boot + root) work!
 
-You do not concatenate the kernel and the filesystem. A Pi SD card is a normal
-disk image with an MBR partition table and a FAT32 boot partition, so the
-kernel is just a file inside that partition. `make image` builds exactly that:
+`make image` builds **`build/sd2.img`**: an MBR with two FAT32 partitions,which is what the bundled flasher writes. (`make sd` build `build/sd.img` it is file system for QEMU)
 
+1. **`BOOT`** (partition 1, type `0x0C`) — `start4.elf`, `fixup4.dat`,
+   `kernel8.img`, `config.txt` and `bcm2711.dtb`. This is the only partition
+   the Pi firmware reads, and it stays readable on macOS/Windows.
+2. **`ROOTFS`** (partition 2, type `0x0B`) — every user ELF from `build/usr/`
+   plus `DOOM.ELF`/`DOOM1.WAD`. The kernel mounts this as `/`.
+
+`src/kernel/fat32.c` prefers the type-`0x0B` root partition in the MBR and
+falls back to the last FAT32 partition, so `/INIT.ELF` and the user programs
+are found on partition 2. A single-partition image (`build/sd.img`) still works
+because its only FAT32 partition is used as the fallback.
+
+1. Build the image and flash a card without Raspberry Pi Imager:
 ```sh
-make image
+tools/flash-sd.sh --list              # show external disks
+tools/flash-sd.sh --device /dev/disk4 # macOS card reader
+tools/flash-sd.sh --device /dev/sdb   # Linux / WSL (attach with usbipd first)
+make flash DEVICE=/dev/disk4          # same, after make built the deps
 ```
 
-The result is `build/sd.img`, a 64 MB MBR + FAT32 image containing:
+2. or Flash `build/sd2.img` with Raspberry Pi Imager → *Use custom*.
 
-* `kernel8.img` — a copy of the raw kernel produced by `make kernel` as `build/kernel.img` (the Pi 4 64-bit loader keys off the canonical `kernel8.img` filename)
-* `config.txt`
-* `bcm2711.dtb` — the board DTB under a short 8.3 name (`config.txt` selects it with `device_tree=`)
-* `start4.elf` and `fixup4.dat` — when present
-* all user-space ELFs and DOOM
+The script builds `build/sd2.img`, refuses internal disks, shows the device
+model/size and requires you to type `YES`, then unmounts the card, writes with
+`dd`, syncs and ejects. `--build-only` creates the image without touching a
+device; `--dry-run` validates the device and prints the commands without writing
+anything. `build/sd2.img` can also be selected in Raspberry Pi Imager (*Use
+custom*), but the script is the supported path because it performs the same
+safety checks you expect from Imager.
 
-Flash **`build/sd.img`** with Raspberry Pi Imager: *Choose OS → Use custom →
-select `build/sd.img` → choose the microSD card → Write*. You do not need to
-format the card first; Imager writes the partition table and FAT32 filesystem.
-
-
-# bug
-```
-emmc2: SD card ready (RCA=0x5048, SDHC/SDXC)                                    
-emmc: using EMMC2 base 0xffff0000fe340000                                       
-fat32: failed to read sector 0                                                  
-                                                                                
-[KERNEL PANIC] cpu=1 at src/kernel/main.c:37                                    
-  ESR_EL1 = 0x0                                                                 
-  FAR_EL1 = 0x0                                                                 
-  ELR_EL1 = 0xffff00000008cd10   
-```
-
-### Method B: replace files in a normal Pi OS image (not tested)
-
-If the custom image still hangs at the rainbow splash, use a stock Raspberry Pi
-OS image as the known-good boot environment (valid MBR/FAT32, matching
-`start4.elf`/`fixup4.dat`, and `overlays/disable-bt.dtbo`):
-
-1. Flash **Raspberry Pi OS Lite** with Raspberry Pi Imager.
-2. Run `make payload` to stage `kernel8.img`, `config.txt`, and every user ELF
-   in `build/sd-card/`.
-3. Open the card's **FAT32 boot partition** (Windows: the small drive normally
-   labelled `bootfs`) and copy the contents of `build/sd-card/` into its root,
-   overwriting `kernel8.img` and `config.txt`.
-4. Eject and boot the Pi.
-
-The Pi OS root filesystem is ignored; this only borrows its boot partition and
-firmware. Because the stock image includes the overlays, `config-pi-os.txt`
-(copied as `config.txt`) can enable `dtoverlay=disable-bt` so PL011 appears on
-GPIO 14/15 at 115200 baud.
-
-### Method C: single self-contained kernel8.img (not tested)
-
-`make embed` builds `build/embed/kernel8.img`, which contains the kernel **and**
-a complete valid FAT32 payload (all user ELFs + `DOOM.ELF`/`DOOM1.WAD`) embedded
-in its read-only data. The kernel mounts that in-memory image instead of the SD
-card, so a stock Pi OS boot partition only needs its `kernel8.img` replaced:
-
-```sh
-make embed
-```
-
-Then copy `build/embed/kernel8.img` over the stock boot partition's
-`kernel8.img`. No other files are needed. If you also replace `config.txt`,
-use `config-pi-os.txt` (no `device_tree=` line, so the stock
-`bcm2711-rpi-4-b.dtb` is used, and `enable_gic=1` is set). Do **not** copy the
-repo `config.txt` onto a stock image: it points at `bcm2711.dtb`, which only
-exists in our own images.
-
-## Embed image (tested work!)
+## 2. Embed image (work!)
 If Windows cannot see the card's FAT32 boot partition, build a complete
 flashable image instead:
 
@@ -82,7 +44,7 @@ flashable image instead:
 make embed-image
 ```
 
-This produces `build/embed/sd.img` (~48 MB: firmware + `config.txt` + DTB +
+This produces **`build/embed/sd.img`** (~48 MB: firmware + `config.txt` + DTB +
 self-contained `kernel8.img`). Flash it(`build/embed/sd.img`) with Raspberry Pi Imager → *Use custom*.
 
 How it works:
@@ -97,10 +59,7 @@ How it works:
 * `init_boot_thread()` then loads `/INIT.ELF` normally; no FAT PANIC occurs.
 
 ### Firmware files
-
-This repo does not ship `start4.elf` / `fixup4.dat`. Copy them (matching
-versions) from the official `raspberrypi/firmware` `boot/` directory into
-`firmware/`, or point `BOOT_FW_DIR` at a directory that already contains them:
+This repo does not ship `start4.elf` / `fixup4.dat`. Copy them (matching versions) from the official `raspberrypi/firmware` `boot/` directory into `firmware/`, or point `BOOT_FW_DIR` at a directory that already contains them:
 
 ```sh
 mkdir -p firmware
@@ -115,12 +74,7 @@ physical hardware. The Pi 4 EEPROM loads `start4.elf`, which then loads
 `kernel8.img` at `0x80000`.
 
 ### Required `config.txt` (normal Pi OS boot partition)
-
-This is `config-pi-os.txt`, copied onto the stock boot partition as
-`config.txt`. The custom `build/sd.img` (Method A) uses `config.txt` with
-`device_tree=bcm2711.dtb` and cannot enable `disable-bt`, because that image has
-no `overlays/` directory.
-
+This is `config.txt` for this os.
 ```ini
 arm_64bit=1
 kernel=kernel8.img
@@ -246,7 +200,7 @@ The `xv6-rpi4 shell` prompt appears on the serial console in parallel with the d
 
 Key points:
 
-* **eMMC:** The Pi 4 SD slot is EMMC2 (`0xFE340000`). If the log says `EMMC2 failed` and falls back to `0xFE300000`, the SD card will not work; investigate the EMMC2 power/clock/CMD sequence rather than the fallback. ADMA2 should normally be reported as `on`; the PIO fallback is used if the controller does not advertise it.
+* **eMMC:** The Pi 4 SD slot is EMMC2 (`0xFE340000`). If the log says `EMMC2 failed` and falls back to `0xFE300000`, the SD card will not work; investigate the EMMC2 power/clock/CMD sequence rather than the fallback. ADMA2 should normally be reported as `on`. `emmc_init()` performs a warm-up `emmc2: scratch read ok at 400 kHz (4-bit)` before switching to 25 MHz; a `1-bit fallback` message means DAT1..3 are unusable and the card stayed on DAT0. If a later read fails, `emmc_read_blocks()` logs `emmc: ... failed ... status=... irpt=...`, disables ADMA2, and retries with programmed I/O; if PIO still fails it steps the SD clock down from 25 MHz to 12.5 MHz and then 400 kHz, logging each change. A card that only works after `emmc: lowering SD clock` is a signal-timing problem, not a FAT32 problem.
 * **PCIe/xHCI:** The VL805 is `VID=0x1106 DID=0x3483`. The mailbox firmware reset must run before BAR0 programming. `xhci_init()` waits for `USBSTS.CNR == 0` **before** `HCRST`; skipping this makes the reset and all `CRCR`/`DCBAAP` writes disappear and leaves the command ring running at address 0 (`CRCR=0x8`). 64-bit xHCI registers are written low-dword-then-high-dword, and `CRCR` is verified after programming. The `.dma_low` pool is remapped `MT_NORMAL_NC`. USB interrupts use legacy **INTA** (INTID 175) on Pi 4; QEMU uses the same path in this tree. `gic_init_distributor()` explicitly sets `GICD_ICFGR` to **level-sensitive** for PCIe INTA. `xhci_ack_interrupts()` clears all set `USBSTS` sources (not only `EINT`), and `xhci_poll()` re-checks the event ring after the ACK. Missing any of these can make the mouse stop after the first click because the level interrupt is never deasserted or the press/release TRB pair is stranded.
 * **USB 2.0 hub & split devices:** The Pi 4 keyboard/mouse sit behind the on-board VIA Labs USB 2.0 hub on root port 1. The hub slot context must be updated with `Hub=1`, `NumberOfPorts`, `MTT` and `TTT` using `D0 | A0` Evaluate Context (readback `ctx hub=1 ports=4 ttt=3`). Low/full-speed children carry only `TTHubSlotID`/`TTPortNumber`/`MTT`; `TTT` stays 0 in the child. Writing `TTT` into the child causes `Address Device cc=17`.
 * **Serial console:** Output goes to the AUX mini UART because Bluetooth owns PL011. Serial input needs the mini-UART RX interrupt (`AUX_MU_IER`, GIC SPI 93 / INTID 125). `init` keeps `sh.elf` running on the console alongside the compositor.

@@ -2,8 +2,11 @@
 /build/usr
 /build/doom
 /build/tmp
-/build/embed/kernel
+/build/embed/
 /tools/qemu
+/build/sd2.img
+/build/kernel8.elf
+/build/kernel.img
 
 # Doom WADs are large data files; keep them out of git.
 /third_party/doomgeneric/DOOM1.WAD
@@ -22,3 +25,6 @@ photo.heif
 photo.jpg
 
 config-pi-os.txt
+
+bfg-1.15.0.jar/build/sd2.img
+/build/embed/

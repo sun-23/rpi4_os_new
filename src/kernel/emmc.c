@@ -79,6 +79,8 @@ u64 emmc_base = 0;
 #define C1_CLK_STABLE (1U << 1)
 #define C1_CLK_EN (1U << 2)
 #define C1_SRST_HC (1U << 24)
+#define C1_SRST_CMD (1U << 25)
+#define C1_SRST_DAT (1U << 26)
 
 // Host Control 1 (EMMC_CONTROL0) bits
 #define C0_DMA_MASK (3U << 3)
@@ -127,6 +129,12 @@ static u32 card_rca = 0;
 static bool is_sdhc = false;
 static bool use_adma = false;
 static Adma2Desc *adma_desc = NULL;
+static u32 emmc_last_cmd_irpt;
+static u32 emmc_last_data_irpt;
+static u32 emmc_base_clock;
+static int emmc_speed_step;
+
+static const u32 emmc_speed_rates[] = {25000000, 12500000, 400000};
 
 static void delay_cycles(u32 count)
 {
@@ -151,6 +159,7 @@ static bool emmc_wait_data_done(u32 timeout)
     while (timeout--)
     {
         u32 irpt = device_get_u32(EMMC_INTERRUPT);
+        emmc_last_data_irpt = irpt;
         if (irpt & INT_ERROR_MASK)
             return false;
         if (irpt & INT_DATA_DONE)
@@ -165,6 +174,7 @@ static bool emmc_send_cmd(u32 cmd, u32 arg, u32 *resp0)
     if (!emmc_wait_mask(EMMC_STATUS, SR_CMD_INHIBIT, false, 100000))
         return false;
 
+    emmc_last_cmd_irpt = 0;
     device_put_u32(EMMC_INTERRUPT, 0xFFFFFFFFU);
     device_put_u32(EMMC_ARG1, arg);
     device_put_u32(EMMC_CMDTM, cmd);
@@ -173,6 +183,7 @@ static bool emmc_send_cmd(u32 cmd, u32 arg, u32 *resp0)
     while (timeout--)
     {
         u32 irpt = device_get_u32(EMMC_INTERRUPT);
+        emmc_last_cmd_irpt = irpt;
         if (irpt & INT_ERROR_MASK)
         {
             device_put_u32(EMMC_INTERRUPT, 0xFFFFFFFFU);
@@ -195,6 +206,50 @@ static bool emmc_send_acmd(u32 acmd, u32 arg, u32 *resp0)
     if (!emmc_send_cmd(CMD_APP_CMD, card_rca << 16, NULL))
         return false;
     return emmc_send_cmd(acmd, arg, resp0);
+}
+
+// Abort an in-flight data transfer so the host and the card can be re-used
+// for another command. Used when a DMA read fails and we retry with PIO.
+static void emmc_reset_data(void)
+{
+    // Best-effort CMD12: after a mid-transfer error the card may still be in
+    // data state, which would make the next command time out.
+    emmc_send_cmd(CMD_STOP_TRANS, 0, NULL);
+
+    u32 c1 = device_get_u32(EMMC_CONTROL1);
+    device_put_u32(EMMC_CONTROL1, c1 | C1_SRST_CMD | C1_SRST_DAT);
+    emmc_wait_mask(EMMC_CONTROL1, C1_SRST_CMD | C1_SRST_DAT, false, 100000);
+
+    device_put_u32(EMMC_INTERRUPT, 0xFFFFFFFFU);
+    emmc_wait_mask(EMMC_STATUS, SR_CMD_INHIBIT | SR_DAT_INHIBIT, false, 100000);
+}
+
+static void emmc_log_read_failure(const char *what, u32 lba, u32 count, bool dma)
+{
+    kprintf("emmc: %s failed lba=%u count=%u dma=%d status=0x%x irpt=0x%x "
+            "cmd_irpt=0x%x data_irpt=0x%x\n",
+            what, lba, count, dma ? 1 : 0,
+            device_get_u32(EMMC_STATUS), device_get_u32(EMMC_INTERRUPT),
+            emmc_last_cmd_irpt, emmc_last_data_irpt);
+}
+
+// Step the data clock down if a read keeps failing. Identification runs at
+// 400 kHz, so that rate always works; 12.5 MHz is a useful middle ground for
+// cards that dislike the full 25 MHz default-speed timing.
+static u32 emmc_clock_div(u32 base_clock, u32 target_rate);
+static bool emmc_set_clock(u32 div);
+
+static bool emmc_next_speed(void)
+{
+    if (emmc_speed_step + 1 >= (int)(sizeof(emmc_speed_rates) / sizeof(emmc_speed_rates[0])) ||
+        !emmc_base_clock)
+        return false;
+
+    emmc_speed_step++;
+    u32 rate = emmc_speed_rates[emmc_speed_step];
+    emmc_set_clock(emmc_clock_div(emmc_base_clock, rate));
+    kprintf("emmc: lowering SD clock to %u Hz\n", rate);
+    return true;
 }
 
 static void emmc_delay_us(u32 us)
@@ -267,7 +322,10 @@ static bool emmc_set_clock(u32 div)
         return false;
 
     device_put_u32(EMMC_CONTROL1, c1 | C1_CLK_EN);
-    delay_cycles(2000);
+    // Let the card see at least 74 clock cycles at the new rate before the
+    // next command. Circle waits ~2 ms here; without it a real SD card can
+    // miss the first data command issued right after a clock change.
+    emmc_delay_us(2000);
     return true;
 }
 
@@ -350,6 +408,49 @@ static bool emmc_adma_build(const void *buf, u32 bytes)
     return true;
 }
 
+// One programmed-I/O read. Used for the reset-time warm-up transfer and as
+// the DMA fallback inside emmc_read_blocks().
+static bool emmc_read_pio(u32 addr, u32 count, void *buf)
+{
+    device_put_u32(EMMC_BLKSIZECNT, (count << 16) | SECTOR_SIZE);
+
+    u32 cmd = (count == 1) ? CMD_READ_SINGLE : (CMD_READ_MULTI | CMD_AC12_EN);
+    if (!emmc_send_cmd(cmd, addr, NULL))
+        return false;
+
+    bool aligned = (((u64)buf & 3U) == 0);
+
+    for (u32 blk = 0; blk < count; blk++)
+    {
+        if (!emmc_wait_mask(EMMC_INTERRUPT, INT_READ_RDY, true, 2000000))
+            return false;
+        device_put_u32(EMMC_INTERRUPT, INT_READ_RDY);
+
+        if (aligned)
+        {
+            u32 *dst = (u32 *)buf + blk * (SECTOR_SIZE / 4);
+            for (u32 w = 0; w < SECTOR_SIZE / 4; w++)
+                dst[w] = device_get_u32(EMMC_DATA);
+        }
+        else
+        {
+            u8 *dst = (u8 *)buf + blk * SECTOR_SIZE;
+            for (u32 w = 0; w < SECTOR_SIZE; w += 4)
+            {
+                u32 word = device_get_u32(EMMC_DATA);
+                dst[w + 0] = (u8)(word);
+                dst[w + 1] = (u8)(word >> 8);
+                dst[w + 2] = (u8)(word >> 16);
+                dst[w + 3] = (u8)(word >> 24);
+            }
+        }
+    }
+
+    return emmc_wait_data_done(2000000);
+}
+
+static u32 emmc_scratch[128] __attribute__((aligned(64)));
+
 static bool emmc_try_init(u64 base)
 {
     emmc_base = base;
@@ -396,6 +497,8 @@ static bool emmc_try_init(u64 base)
     }
 
     kprintf("emmc2: base clock=%u Hz, caps=0x%x\n", base_clock, caps);
+    emmc_base_clock = base_clock;
+    emmc_speed_step = 0;
 
     // Set 400 kHz identification clock.
     if (!emmc_set_clock(emmc_clock_div(base_clock, 400000)))
@@ -466,10 +569,41 @@ static bool emmc_try_init(u64 base)
         u32 c0 = device_get_u32(EMMC_CONTROL0);
         device_put_u32(EMMC_CONTROL0, c0 | C0_4BIT);
     }
-    emmc_set_clock(emmc_clock_div(base_clock, 25000000));
 
     if (!is_sdhc)
         emmc_send_cmd(CMD_SET_BLOCKLEN, SECTOR_SIZE, NULL);
+
+    // Warm-up transfer at the identification clock. If this works but the
+    // 25 MHz transfer does not, the problem is signal timing rather than
+    // wiring. It also primes the controller's data path before FAT32 runs.
+    if (emmc_read_pio(0, 1, emmc_scratch))
+    {
+        kprintf("emmc2: scratch read ok at 400 kHz (4-bit)\n");
+    }
+    else
+    {
+        emmc_reset_data();
+
+        // Some cards/boards accept commands in 4-bit mode but cannot move
+        // data on DAT1..3. Fall back to the single DAT0 line if that fails.
+        bool one_bit = false;
+        if (emmc_send_acmd(ACMD_SET_BUS_WIDTH, 0, NULL))
+        {
+            u32 c0 = device_get_u32(EMMC_CONTROL0);
+            device_put_u32(EMMC_CONTROL0, c0 & ~C0_4BIT);
+            one_bit = true;
+        }
+
+        if (one_bit && emmc_read_pio(0, 1, emmc_scratch))
+            kprintf("emmc2: scratch read ok at 400 kHz (1-bit fallback)\n");
+        else
+        {
+            kprintf("emmc2: scratch read failed at 400 kHz\n");
+            emmc_reset_data();
+        }
+    }
+
+    emmc_set_clock(emmc_clock_div(base_clock, 25000000));
 
     kprintf("emmc2: SD card ready (RCA=0x%x, %s)\n",
             card_rca, is_sdhc ? "SDHC/SDXC" : "SDSC");
@@ -526,68 +660,71 @@ bool emmc_read_blocks(u32 lba, u32 count, void *buf)
     u32 addr = is_sdhc ? lba : (lba * SECTOR_SIZE);
     u32 bytes = count * SECTOR_SIZE;
 
-    if (!emmc_wait_mask(EMMC_STATUS, SR_CMD_INHIBIT | SR_DAT_INHIBIT, false, 100000))
-        goto out;
-
-    device_put_u32(EMMC_BLKSIZECNT, (count << 16) | SECTOR_SIZE);
-
-    bool dma = use_adma && adma_desc && emmc_adma_build(buf, bytes);
-    u32 cmd = (count == 1) ? CMD_READ_SINGLE : (CMD_READ_MULTI | CMD_AC12_EN);
-
-    if (dma)
+    // First attempt uses ADMA2 when available. Real Pi 4 cards occasionally
+    // reject the first DMA transfer after a clock/bus-width switch, so fall
+    // back to programmed I/O (the path Circle uses) and then to a slower
+    // clock instead of panicking.
+    for (int attempt = 0; attempt < 4 && !ok; attempt++)
     {
-        emmc_cache_clean_inval(buf, bytes);
-        device_put_u32(EMMC_ADMA_ADDR, (u32)V2P((u64)adma_desc));
-        cmd |= CMD_DMA_EN;
-    }
-
-    if (!emmc_send_cmd(cmd, addr, NULL))
-        goto out;
-
-    if (dma)
-    {
-        if (!emmc_wait_data_done(500000))
-            goto out;
-        emmc_cache_inval(buf, bytes);
-    }
-    else
-    {
-        bool aligned = (((u64)buf & 3U) == 0);
-
-        for (u32 blk = 0; blk < count; blk++)
+        if (!emmc_wait_mask(EMMC_STATUS, SR_CMD_INHIBIT | SR_DAT_INHIBIT, false, 100000))
         {
-            if (!emmc_wait_mask(EMMC_INTERRUPT, INT_READ_RDY, true, 200000))
-                goto out;
-            device_put_u32(EMMC_INTERRUPT, INT_READ_RDY);
-
-            if (aligned)
-            {
-                u32 *dst = (u32 *)buf + blk * (SECTOR_SIZE / 4);
-                for (u32 w = 0; w < SECTOR_SIZE / 4; w++)
-                    dst[w] = device_get_u32(EMMC_DATA);
-            }
-            else
-            {
-                u8 *dst = (u8 *)buf + blk * SECTOR_SIZE;
-                for (u32 w = 0; w < SECTOR_SIZE; w += 4)
-                {
-                    u32 word = device_get_u32(EMMC_DATA);
-                    dst[w + 0] = (u8)(word);
-                    dst[w + 1] = (u8)(word >> 8);
-                    dst[w + 2] = (u8)(word >> 16);
-                    dst[w + 3] = (u8)(word >> 24);
-                }
-            }
+            emmc_log_read_failure("wait idle before read", lba, count, false);
+            if (emmc_next_speed())
+                continue;
+            break;
         }
 
-        if (!emmc_wait_data_done(200000))
-            goto out;
+        device_put_u32(EMMC_BLKSIZECNT, (count << 16) | SECTOR_SIZE);
+
+        bool dma = (attempt == 0) && use_adma && adma_desc &&
+                   emmc_adma_build(buf, bytes);
+
+        if (dma)
+        {
+            u32 cmd = (count == 1) ? CMD_READ_SINGLE
+                                   : (CMD_READ_MULTI | CMD_AC12_EN);
+            emmc_cache_clean_inval(buf, bytes);
+            device_put_u32(EMMC_ADMA_ADDR, (u32)V2P((u64)adma_desc));
+            cmd |= CMD_DMA_EN;
+
+            if (!emmc_send_cmd(cmd, addr, NULL))
+            {
+                emmc_log_read_failure("ADMA2 read command", lba, count, true);
+                emmc_reset_data();
+                use_adma = false;
+                continue;
+            }
+
+            if (emmc_wait_data_done(500000))
+            {
+                emmc_cache_inval(buf, bytes);
+                ok = true;
+                break;
+            }
+
+            emmc_log_read_failure("ADMA2 read", lba, count, true);
+            emmc_reset_data();
+            use_adma = false;
+            kprintf("emmc: ADMA2 read failed, retrying with PIO\n");
+            continue;
+        }
+
+        // Programmed I/O: emmc_read_pio() issues the command itself.
+        if (!emmc_read_pio(addr, count, buf))
+        {
+            emmc_log_read_failure("PIO read", lba, count, false);
+            emmc_reset_data();
+            if (emmc_next_speed())
+                continue;
+            break;
+        }
+
+        ok = true;
     }
 
-    device_put_u32(EMMC_INTERRUPT, 0xFFFFFFFFU);
-    ok = true;
+    if (ok)
+        device_put_u32(EMMC_INTERRUPT, 0xFFFFFFFFU);
 
-out:
     release(&emmc_lock);
     return ok;
 }
