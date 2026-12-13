@@ -159,9 +159,11 @@ void _start(void)
         i64 n;
         while ((n = read(from_sh[0], buf, sizeof(buf))) > 0)
         {
-            printf("wl_term: read %d bytes\n", (int)n);
-            for (i64 i = 0; i < n; i++)
+            // printf("wl_term: read %d bytes\n", (int)n);
+            for (i64 i = 0; i < n; i++) {
                 term_putc(buf[i]);
+                printf("%c", buf[i]); //show on serial console.
+            }
             dirty = true;
         }
         if (n == 0)

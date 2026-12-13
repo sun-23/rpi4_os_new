@@ -34,12 +34,13 @@ void _start(void)
     printf("init: starting Wayland Desktop Environment...\n");
 
     // Keep a shell on the serial console available independently of the GUI.
-    int shell_pid = fork();
-    if (shell_pid == 0)
-    {
-        serial_shell_loop();
-        exit(1);
-    }
+    // but it bug when typing on serial console, so I comment it out for now.
+    // int shell_pid = fork();
+    // if (shell_pid == 0)
+    // {
+    //     serial_shell_loop();
+    //     exit(1);
+    // }
 
     while (1)
     {
