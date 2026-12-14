@@ -11,18 +11,22 @@
 | no-FP Doom build (`-mgeneral-regs-only -DDOOM_NO_FP`) | Implemented |
 | `doomgeneric_rpi4.c` platform layer and `_start` | Implemented |
 | `DOOM.ELF` + `DOOM1.WAD` packaging | Implemented |
-| Doom reaches the title/menu in QEMU | Verified |
+| Doom reaches the title/menu in QEMU | Verified; two simultaneous instances also verified |
 | gameplay, mouse, sound, savegames | Remaining tuning/manual tests |
 
 Doom is launched through the compositor: the terminal `doom` command sends
 `WL_REQ_SPAWN`, and the panel has a **Doom** button. The port deliberately
 does not `exec()` Doom from the shell because the shell runs inside `wl_term`
-and used to close the Wayland fds. See Step 5 for details.
+and used to close the Wayland fds. Each launch creates a fresh client, so
+multiple Doom windows (and multiple Paint/terminal windows) can run at the
+same time. See Step 5 for details.
 
-The FAT32 read path was also tuned during bring-up: reads now use
-multi-sector `emmc_read_blocks()` transfers and a per-file cluster cursor, so
-large WAD/ELF loads do not issue one 512-byte command per sector or walk the
-FAT from the first cluster for every read. See Step 7.
+The SD/FAT32 read path was also tuned during bring-up: a double-encoded eMMC
+clock divider was fixed, ADMA2 descriptors were corrected, reads now use
+multi-sector `emmc_read_blocks()` transfers, a per-file cluster cursor avoids
+re-walking the FAT, and the image's FAT is kept resident in RAM. Large
+WAD/ELF loads no longer run at ~98 kHz or issue one 512-byte command per
+sector. See Step 7.
 
 Doomgeneric needs a small POSIX-like C platform. The current OS is close on storage and display, but several prerequisites are still missing. These are the blockers I would complete before starting the port.
 
@@ -169,24 +173,30 @@ The following small patches were applied for this environment:
 - Mouse: optional. Keyboard-only Doom works; `usemouse` can stay 0.
 - Savegames/config: optional for the first boot. Config read failure falls back to defaults. Savegame writing needs `remove`/`rename` or a patch to write directly to the final file.
 
-## 10. FAT32 I/O speedup (implemented)
+## 10. eMMC and FAT32 I/O speedup (implemented)
 
 Doom's WAD load is dominated by `fseek` + `fread` calls from
-`w_file_stdc.c`. The original FAT32 read path issued one 512-byte
-`emmc_read_blocks()` command per sector and walked the FAT chain from the
-first cluster on every read. `src/kernel/fat32.c` now:
+`w_file_stdc.c`. Three layers were fixed:
 
-- reads all remaining whole sectors of a cluster with one multi-sector
-  `emmc_read_blocks(lba, nsec, dst)` command
-- uses `FatFile->cur_cluster` / `cur_clus_idx` as a per-file cluster cursor so
-  forward reads resume where the previous read stopped
-- keeps the 512-byte bounce buffer only for mid-sector starts and the final
-  partial sector, so reads never overrun the caller's length
+- **SD clock:** `emmc_clock_div()` returned an already-encoded CONTROL1
+  divider while `emmc_set_clock()` encoded it again. At the Pi 4's 100 MHz
+  EMMC2 base clock the intended 25 MHz setting (divider `2`) became `512`,
+  so the card ran at about 97.7 kHz. The helper now returns the raw divider
+  and the setter encodes it once; the log reports
+  `emmc2: data clock 25000000 Hz (div=2)`.
+- **ADMA2:** the 32-bit descriptor layout was corrected to
+  `u16 attr; u16 len; u32 addr;`. The old address-first layout made the
+  controller see an invalid `VALID` bit and stay on PIO.
+- **FAT32:** reads now coalesce whole-sector parts of a cluster into one
+  multi-sector `emmc_read_blocks(lba, nsec, dst)` command, keep a per-file
+  cluster cursor (`FatFile->cur_cluster` / `cur_clus_idx`), and keep the
+  image's small FAT resident in RAM (`fat_ram=on`). The 512-byte bounce
+  buffer is used only for mid-sector starts and the final partial sector.
 
-In QEMU, the `doom` command to `I_InitGraphics` dropped from roughly 90-120
-seconds to about 32-47 seconds. The reference `uva-os-world5` kernel gets the
-same effect with FatFs plus a block buffer cache; this port applies the idea
-directly in its FAT32 layer. See
+In QEMU TCG, the `doom` command to `I_InitGraphics` dropped from roughly
+90-120 seconds to about **9 seconds** in the current tree. The reference
+`uva-os-world5` kernel gets a similar effect with FatFs plus a block buffer
+cache; this port applies the idea directly in its FAT32 layer. See
 [`07_bringup.md#76-performance-tuning`](DOOM/07_bringup.md#76-performance-tuning)
 for code and verification details.
 

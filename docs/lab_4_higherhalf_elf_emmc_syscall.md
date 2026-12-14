@@ -80,8 +80,8 @@ Physical Raspberry Pi 4B silicon routes the microSD card slot to the **EMMC2** c
 
 1. **Runtime Controller Selection:** `emmc_init()` explicitly sets the global `emmc_base` to `P2V(0xFE340000)` before the first probe, logs the selected controller, and falls back to `P2V(0xFE300000)` only if EMMC2 fails. Every `EMMC_*` register macro uses that runtime base, so later `emmc_read_blocks()` / `emmc_write_blocks()` calls target whichever controller initialized successfully.
 2. **Power & Host Control:** After `C1_SRST_HC`, the driver clears Host Control 2 (`CONTROL2 = 0`) and enables SD Bus Power with 3.3 V selection (`CONTROL0 |= 0x0F << 8`). It also checks the card-detect status bit and logs a warning rather than silently continuing.
-3. **Clock Selection:** The firmware clock manager is queried through the property mailbox (`mbox_get_clock_rate(12)` for EMMC2, `1` for EMMC). The driver computes the SDHCI 10-bit divider from that rate with Circle's power-of-two algorithm, defaults to 100 MHz if the mailbox answer is unavailable or implausible, and programs 400 kHz for identification and 25 MHz for data transfer. This avoids the old hard-coded 200 MHz assumption (the Pi 4 EMMC2 base clock is commonly 100 MHz).
-4. **DMA & PIO Data Path:** `CAP_ADMA2` is checked at runtime. When supported, `emmc_read_blocks()` / `emmc_write_blocks()` build 32-bit ADMA2 descriptors in a `kalloc_dma()` page, clean/invalidate the data buffer, and wait for `INT_DATA_DONE`. Otherwise they use word-wide PIO FIFO accesses (`u32` stores/loads for aligned buffers). Multi-block commands enable `AC12EN`.
+3. **Clock Selection:** The firmware clock manager is queried through the property mailbox (`mbox_get_clock_rate(12)` for EMMC2, `1` for EMMC). The driver computes the SDHCI 10-bit divider from that rate with Circle's power-of-two algorithm, defaults to 100 MHz if the mailbox answer is unavailable or implausible, and programs 400 kHz for identification and 25 MHz for data transfer. This avoids the old hard-coded 200 MHz assumption (the Pi 4 EMMC2 base clock is commonly 100 MHz). `emmc_clock_div()` returns the **raw** divider and `emmc_set_clock()` encodes it once into `CONTROL1[15:8]` / `CONTROL1[7:6]`; an earlier revision returned an already-encoded field, so the setter encoded it twice and 25 MHz became about 97.7 kHz (divider `2` -> `512`). The boot log now reports the actual rates, e.g. `emmc2: data clock 25000000 Hz (div=2)`.
+4. **DMA & PIO Data Path:** `CAP_ADMA2` is checked at runtime. When supported, `emmc_read_blocks()` / `emmc_write_blocks()` build 32-bit ADMA2 descriptors in a `kalloc_dma()` page, clean/invalidate the data buffer, and wait for `INT_DATA_DONE`. The descriptor layout is `u16 attr; u16 len; u32 addr;` (offsets 0, 2, 4); the old address-first layout made the controller see an invalid `VALID` bit and fall back to PIO. Otherwise the driver uses word-wide PIO FIFO accesses (`u32` stores/loads for aligned buffers). Multi-block commands enable `AC12EN`.
 5. **SD Card Identification Sequence:**
    * `CMD0` (`GO_IDLE`): Resets card to idle state.
    * `CMD8` (`SEND_IF_COND`, arg `0x1AA`): Verifies SD v2.0 voltage compatibility.
@@ -111,7 +111,7 @@ The original read path was correct but slow for large files:
    had just visited that cluster. Doom's `W_Init` reads many WAD lumps in
    increasing offset order, so this repeated the same FAT walk for each lump.
 
-The read path now has two optimizations in `src/kernel/fat32.c`.
+The read path now has three optimizations in `src/kernel/fat32.c`.
 
 **1. Multi-sector cluster reads.** For the whole-sector part of a cluster,
 one command reads all remaining sectors:
@@ -162,12 +162,22 @@ stored in `FatFile`, `fat32_read()` now takes `FatFile *` rather than
 `const FatFile *`; `src/kernel/file.c` and `src/kernel/elf.c` both pass
 mutable file structures.
 
+**3. Resident FAT.** The 64 MB image's FAT is only a few hundred KB, so
+`fat32_init()` reads it once with 4 KB multi-block transfers into the 2 MB
+`fat_ram_storage` buffer and reports `fat_ram=on`. `next_cluster()` then walks
+the chain from RAM instead of issuing an SD command for every FAT sector;
+larger filesystems fall back to the one-sector cache.
+
 **Effect.** For a 4.2 MB WAD, this removes most per-sector command overhead
-and most repeated FAT walks. In QEMU, the Doom `doom` command to
-`I_InitGraphics` dropped from roughly 90-120 seconds to about 32-47 seconds.
-The reference `uva-os-world5` kernel achieves the same effect with FatFs plus
-a block buffer cache (`bio.c` / `buf.h`); this port applies the idea directly
-in its FAT32 layer, keeping the small FAT-sector cache for metadata.
+and most repeated FAT walks. The larger win came from fixing the eMMC clock
+divider double-encoding described above: with the bus actually at 25 MHz
+instead of ~97.7 kHz, the WAD transfer no longer dominates startup. In QEMU
+TCG, the Doom `doom` command to `I_InitGraphics` dropped from roughly
+90-120 seconds (original tree) to about 9 seconds in the current tree. The
+reference `uva-os-world5` kernel achieves the same effect with FatFs plus a
+block buffer cache (`bio.c` / `buf.h`); this port applies the idea directly
+in its FAT32 layer, with the resident FAT as the primary metadata path and
+the small sector cache as a fallback.
 
 The change also speeds up `kexec()`: the ELF loader streams each `PT_LOAD`
 segment through the same `fat32_read()` path, so larger user binaries load

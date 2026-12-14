@@ -111,12 +111,19 @@ Both paths start `DOOM.ELF` through the compositor so it gets its own Wayland
 connection. The shell does not `exec` Doom itself (it has closed the Wayland
 file descriptors); it sends `WL_REQ_SPAWN` to the compositor instead.
 
+Each click or `doom` command creates a **new** instance. Doom is not a
+singleton: two instances can run in separate windows, each with its own
+process, WAD handle, surface, and game state. See
+[Running multiple applications](#running-multiple-applications).
+
 ## Existing OS pieces used by the port
 
-- FAT32 read/write and the 64 MB SD image, with multi-sector reads and a
-  per-file cluster cursor for large sequential loads
+- FAT32 read/write and the 64 MB SD image, with a corrected 25 MHz SD clock,
+  multi-sector reads, a per-file cluster cursor, and a resident RAM FAT for
+  large sequential loads
 - `open`, `read`, `write`, `close`, `lseek`, `mmap`, `sbrk`, `sysinfo`, `yield`
 - Wayland-style client surfaces (`wl_client.c`) and a damage-aware compositor
+  that supports multiple simultaneous application windows
 - cacheable framebuffer with `SYS_fb_flush`
 - USB HID keyboard/mouse over xHCI
 - 128 KB user stack
@@ -146,20 +153,67 @@ does not implement the PWM block, so PWM is skipped there. See
 
 ## I/O speedup for WAD loading
 
-The first QEMU bring-up spent most of its time in the FAT32 read path. Two
-kernel changes in `src/kernel/fat32.c` cut that down:
+The first QEMU bring-up spent most of its time in the SD/FAT32 path. Three
+changes cut that down:
 
-- whole-sector parts of a cluster are read with one multi-sector
-  `emmc_read_blocks(lba, nsec, dst)` command instead of one 512-byte command
-  per sector
-- `FatFile->cur_cluster` / `cur_clus_idx` form a per-file cluster cursor used
-  by `fat32_read()`, so sequential WAD/ELF reads do not walk the FAT from the
-  first cluster on every call
+- **Correct SD clock divider.** `emmc_clock_div()` used to return an
+  already-encoded CONTROL1 field and `emmc_set_clock()` encoded it again.
+  At the Pi 4's 100 MHz EMMC2 base clock, the intended 25 MHz setting
+  (divider `2`) became `512`, or about **97.7 kHz**. A 4.2 MB WAD took about
+  85 seconds just to transfer. The helper now returns the raw divider and
+  the setter encodes it once; the log shows
+  `emmc2: data clock 25000000 Hz (div=2)`.
+- **32-bit ADMA2 descriptor layout.** The descriptor is now
+  `u16 attr; u16 len; u32 addr;` (offsets 0, 2, 4). The old address-first
+  layout made the controller see an invalid `VALID` bit and stay on PIO.
+- **FAT32 read path.** Whole-sector parts of a cluster are read with one
+  multi-sector `emmc_read_blocks(lba, nsec, dst)` command instead of one
+  512-byte command per sector; `FatFile->cur_cluster` / `cur_clus_idx` keep a
+  per-file cursor so sequential WAD/ELF reads do not walk the FAT from the
+  first cluster on every call; and the small 64 MB image's FAT is kept
+  resident in RAM (`fat_ram=on`).
 
-In QEMU, `doom` to `I_InitGraphics` dropped from roughly 90-120 seconds to
-about 32-47 seconds. See
+In QEMU TCG, `doom` to `I_InitGraphics` dropped from roughly 90-120 seconds
+to about **9 seconds** in the current tree. See
 [`07_bringup.md#76-performance-tuning`](07_bringup.md#76-performance-tuning)
 for the code, correctness details, and remaining tuning options.
+
+## Running multiple applications
+
+The compositor can host several clients at once (`MAX_SURFACES = 8`). Every
+panel click and every terminal `doom` command goes through
+`wl_launch_app()`, which creates a fresh process, Wayland pipe pair, and
+shared-memory surface. Paint and terminal windows are also multi-instance.
+
+Two Doom instances produce separate surfaces and both load the WAD:
+
+```text
+compositor: spawned DOOM.ELF in slot 2 (pid 5)
+compositor: spawned DOOM.ELF in slot 3 (pid 6)
+wl_client: surface 640x400 shm_id=2
+wl_client: surface 640x400 shm_id=3
+W_Init: Init WADfiles.
+W_Init: Init WADfiles.
+I_InitGraphics: DOOM screen size: w x h: 320 x 200
+I_InitGraphics: DOOM screen size: w x h: 320 x 200
+```
+
+Click a title bar to focus a window; only the topmost client receives
+keyboard input. The other game keeps running in the background. Since the SD
+and FAT32 layers serialize reads, starting both at once can take slightly
+longer than starting one.
+
+Multi-client operation also required `NOFILE = 32` (7 compositor fds + 2 pipe
+fds per client, so 8 clients need 23), closing inherited descriptors above 4
+in each child, and reaping exited clients with `wait_nohang()`. Without those,
+the compositor could run out of pipe fds after a few windows or leak zombies
+until the process table was full. Details are in
+[`../driver_and_display_improvements.md`](../driver_and_display_improvements.md)
+section 4.6.
+
+One limitation: `/dev/audio` is a single hardware stream. If both Doom
+instances play sound, their audio writes interleave. Focus-aware audio
+gating would be needed to make only the selected window audible.
 
 ## Optional work left after the first port
 
@@ -167,6 +221,7 @@ These are not blockers for the first running port:
 
 - Doom music (MIDI/OPL); sound effects are implemented
 - mouse input (keyboard-only Doom works)
+- per-window audio isolation when multiple Doom instances run
 - savegames and config writes (`remove`/`rename`/`mkdir` are still stubs)
 - networking
 - hardware-accelerated scaling or a GPU cursor

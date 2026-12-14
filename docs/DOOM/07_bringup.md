@@ -82,7 +82,8 @@ No `IWAD not found`, FP/SIMD trap, kernel panic, or assertion appears.
 | Immediate crash at startup | `_start` did not call `doomgeneric_Create`/`Tick`, or BSS not zeroed | Step 5 entry, ELF loader BSS |
 | `ESR_EL1` FP/SIMD trap (`EC=0x07`) | float path left in Doom or libc compiled with FP | Step 4 no-FP patches/flags |
 | Window opens but stays black | `DG_DrawFrame` not called or alpha not set | Step 5 `DG_DrawFrame`, `0xFF000000` OR, `wl_commit` |
-| Screen updates very slowly | full-window commit plus QEMU display emulation; WAD reads | compositor damage rect, WAD caching, QEMU vs hardware |
+| Doom takes minutes to reach the menu | SD bus running at ~98 kHz because the clock divider was encoded twice | boot log `emmc2: data clock`; should be 25 MHz (`div=2` on 100 MHz EMMC2) |
+| Screen updates very slowly | full-window commit plus QEMU display emulation; WAD reads | compositor damage rect, resident FAT/multi-sector reads, QEMU vs hardware |
 | Keyboard does nothing | compositor did not open `/dev/kbd0`, raw events not generated, or mapping missing | Step 1 raw test, Step 5 `DG_GetKey`, compositor raw kbd fd |
 | Keys work but arrows/Ctrl/Shift do not | HID usage mapping missing or Doom keycode wrong | Step 1/5 mapping table |
 | `doom` prints "needs the Wayland compositor" | shell is not running under `wl_term` (no fd 4) | start from the desktop terminal or panel button |
@@ -132,6 +133,44 @@ The window is created by `wl_create_surface(&surface, 1, 640, 400, "DOOM")`
 when the compositor spawns `DOOM.ELF`. Closing the window sends
 `WL_EVT_CLOSE`; `DG_DrawFrame()` calls `wl_destroy_surface()` and `exit(0)`.
 
+### 7.5.1 Multiple applications and Doom instances
+
+Clicking the panel button or typing `doom` always creates a new client; Doom
+is no longer a singleton and does not focus an existing window. Each instance
+gets its own process, Wayland pipe pair, 640x400 shared-memory surface, WAD
+file handle, and game state. Paint and the terminal can also be opened more
+than once, up to the compositor's 8 surface slots.
+
+A two-instance launch produced:
+
+```text
+compositor: spawned DOOM.ELF in slot 2 (pid 5)
+compositor: spawned DOOM.ELF in slot 3 (pid 6)
+wl_client: surface 640x400 shm_id=2
+wl_client: surface 640x400 shm_id=3
+compositor: create surface id=1 640x400 shm=2 mapped=0x60000000
+compositor: create surface id=1 640x400 shm=3 mapped=0x60c00000
+W_Init: Init WADfiles.
+W_Init: Init WADfiles.
+I_InitGraphics: DOOM screen size: w x h: 320 x 200
+I_InitGraphics: DOOM screen size: w x h: 320 x 200
+```
+
+Input is focus-based: the topmost window receives raw HID and ASCII keyboard
+events. Click a title bar to raise it and switch control; the other Doom
+instance keeps running in the background. The SD/FAT32 layer serializes
+reads, so two instances starting at once may take slightly longer than one,
+but both load the WAD correctly.
+
+The audio device is still a single `/dev/audio` ring. If both instances play
+sound, their writes interleave; making only the focused window audible would
+need a focus event from the compositor to the Doom client.
+
+The multi-client path also required raising the per-process fd table from 16
+to 32 (`NOFILE`) and reaping exited clients with `wait_nohang()`. Without
+those, a few windows could exhaust the compositor's pipe fds or the process
+table. See `docs/driver_and_display_improvements.md` section 4.6.
+
 ## 7.6 Performance tuning
 
 Doom is CPU-rendered; the main costs are:
@@ -146,12 +185,16 @@ QEMU measurements from this tree:
 
 | Stage | Time |
 |-------|------|
-| desktop and shell ready | about 7-9 seconds after boot |
-| `doom` command to `I_InitGraphics` before FAT32 tuning | roughly 90-120 seconds |
-| `doom` command to `I_InitGraphics` after FAT32 tuning | about 32-47 seconds |
+| desktop/compositor ready | about 6 seconds after boot |
+| `doom` command to `I_InitGraphics` before FAT32/eMMC tuning | roughly 90-120 seconds |
+| after FAT32 multi-sector reads + per-file cursor (clock still wrong) | about 32-47 seconds |
+| current tree, after eMMC clock/ADMA2 fix | about **9 seconds** |
 
-QEMU uses TCG, so these numbers are much slower than a Pi 4. They are useful
-for comparing changes, not for predicting real hardware performance.
+The 9-second figure is from the compositor spawn (`compositor: spawned
+DOOM.ELF`) to `I_InitGraphics`, with the 4.2 MB WAD read from FAT32. The
+desktop itself reaches `compositor: starting...` in about 6 seconds. QEMU uses
+TCG, so these numbers are much slower than a Pi 4. They are useful for
+comparing changes, not for predicting real hardware performance.
 
 ## 7.6.1 Why loading the WAD was slow
 
@@ -162,19 +205,53 @@ call chain is:
 fread() -> read() -> file_read() -> fat32_read() -> fat32_read_locked()
 ```
 
-The original `fat32_read_locked()` had two expensive properties:
+The original bring-up had three expensive properties:
 
-1. It issued one `emmc_read_blocks(lba + s, 1, sec)` command for every
-   512-byte sector. A 4 KB cluster therefore cost eight SDHCI command/IRQ
-   round trips instead of one multi-block transfer.
-2. It started from `file->first_cluster` and followed the FAT chain to
-   `offset / bytes_per_cluster` on every call. Doom's `W_Init` reads many
-   lumps in increasing offset order, so this repeated the same FAT walk for
+1. **The SD bus was not actually running at 25 MHz.** `emmc_clock_div()`
+   returned an already-encoded CONTROL1 divider and `emmc_set_clock()`
+   encoded it a second time. At a 100 MHz EMMC2 base clock the intended
+   divider `2` (25 MHz) became `512`, so the card ran at about **97.7 kHz**.
+   A 4.2 MB WAD took roughly 85 seconds to transfer at that rate. This was the
+   dominant cost and could not be fixed by FAT32 tuning alone.
+2. **One SDHCI command per 512-byte sector.** It issued
+   `emmc_read_blocks(lba + s, 1, sec)` for every sector. A 4 KB cluster
+   therefore cost eight command/IRQ round trips instead of one multi-block
+   transfer.
+3. **A FAT walk from `first_cluster` on every read.** It followed the FAT
+   chain to `offset / bytes_per_cluster` for each call. Doom's `W_Init` reads
+   many lumps in increasing offset order, so this repeated the same walk for
    every lump.
 
 ## 7.6.2 Implemented speedups
 
-`src/kernel/fat32.c` now has two changes.
+The fix spans three layers: the eMMC controller, the FAT32 read path, and the
+FAT metadata cache.
+
+### eMMC clock and ADMA2
+
+`emmc_clock_div()` now returns the raw divider and `emmc_set_clock()` encodes
+it exactly once:
+
+```c
+u32 div = emmc_clock_div(base_clock, 25000000); // raw: 2 at 100 MHz
+emmc_set_clock(div);                            // encodes CONTROL1 once
+```
+
+The boot log now shows the programmed rate, for example on Pi 4 EMMC2:
+
+```text
+emmc2: base clock=100000000 Hz, caps=...
+emmc2: ident clock 390625 Hz (div=128)
+emmc2: data clock 25000000 Hz (div=2)
+```
+
+QEMU's legacy SDHCI runs at 50 MHz, so it reports the same 25 MHz data rate
+with `div=1`.
+
+The 32-bit ADMA2 descriptor was also corrected to the SDHCI layout
+`u16 attr; u16 len; u32 addr;` (offsets 0, 2, 4). The old address-first layout
+made the controller read the low address bits as the `VALID` flag and fall
+back to PIO permanently. Physical Pi 4 EMMC2 should now report `adma2=on`.
 
 ### Multi-sector cluster reads
 
@@ -247,6 +324,20 @@ This changes the internal API slightly: `fat32_read()` now takes
 The only callers are `src/kernel/file.c` and `src/kernel/elf.c`, both of which
 already own mutable `FatFile` structures.
 
+### Resident FAT cache
+
+The 64 MB image has a FAT of a few hundred KB, which fits comfortably in the
+2 MB `fat_ram_storage` buffer. `fat32_init()` reads it once with 4 KB
+multi-block transfers and reports `fat_ram=on`:
+
+```text
+fat32: mounted (part_lba=2048, spc=1, root_clus=2, fat_ram=on)
+```
+
+`next_cluster()` then walks the chain from RAM instead of issuing an SD
+command per FAT sector. If the FAT is larger than the static buffer, the
+driver keeps the previous one-sector cache behavior.
+
 ### Why this matches the reference architecture
 
 The reference `uva-os-world5` kernel uses FatFs plus a block buffer cache
@@ -256,11 +347,12 @@ the same idea at the FAT32 layer:
 
 - coalesce adjacent sector reads into one multi-block transfer
 - keep a per-file cursor so forward access is sequential
-- keep a small FAT-sector cache for metadata
+- keep the whole FAT resident when it fits, with a small sector cache as
+  fallback
 
-For a 4.2 MB WAD this removes most of the per-sector command overhead and
-most repeated FAT walks, which is why the QEMU load time dropped from roughly
-90-120 seconds to 32-47 seconds.
+Together these changes remove the 98 kHz bus bottleneck and most per-sector
+command overhead plus repeated FAT walks. The QEMU load time dropped from
+roughly 90-120 seconds to about 9 seconds for a 4.2 MB WAD.
 
 ## 7.7 WAD I/O tuning
 
@@ -322,11 +414,13 @@ Config read failures are non-fatal; Doom falls back to built-in defaults.
 - [x] Raw HID key press/release events reach `DG_GetKey()`.
 - [x] The shareware WAD loads from FAT32 through `fopen`/`fseek`/`fread`.
 - [x] No FP/SIMD trap, kernel panic, or stack overflow during startup.
+- [x] Two independent Doom instances reach `I_InitGraphics` in separate windows.
+- [x] Paint and terminal windows keep working while Doom runs.
 - [ ] New Game enters a level and renders at a playable rate (next manual test).
 - [ ] The Doom window can be moved/closed through the compositor.
 - [ ] Re-running Doom after exit works.
-- [ ] The rest of the desktop (terminal, paint) still works while Doom runs.
 
-The last four are manual gameplay/tuning checks. The port infrastructure and
-startup path are complete; remaining work is performance, mouse support,
-sound, and savegames.
+The three unchecked items are manual gameplay/tuning checks. The port
+infrastructure, startup path, and multi-instance launch are complete;
+remaining work is performance, mouse support, sound isolation for multiple
+windows, and savegames.

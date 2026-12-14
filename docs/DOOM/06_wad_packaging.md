@@ -123,7 +123,7 @@ doom
 directly. The compositor then calls:
 
 ```c
-wl_spawn_client("DOOM.ELF", "DOOM");
+wl_launch_app("DOOM.ELF", "DOOM");
 ```
 
 Both paths produce the same result. The `_start` in `doomgeneric_rpi4.c`
@@ -134,6 +134,14 @@ supplies:
 ```
 
 so Doom does not need command-line arguments from the shell.
+
+Each click or `doom` command starts a **new** independent instance; it does
+not focus an existing window. The compositor supports multiple simultaneous
+clients, so two Doom windows can run side by side, each with its own Wayland
+pipes, 640x400 shared-memory surface, WAD file handle, and game state. Input
+goes to the focused window (click a title bar to switch). The only shared
+resource is `/dev/audio`, so two instances that play sound will interleave
+their audio until focus-aware audio gating is added.
 
 ## 6.5 Path and config behavior
 

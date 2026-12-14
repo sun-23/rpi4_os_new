@@ -251,6 +251,11 @@ The mixer is integer-only, so the no-FP Doom build
   more work.
 - **One audio device.** The first configured UAC1 output is used; there is no
   device selection or mixer.
+- **No per-window audio isolation.** `/dev/audio` has no process ownership.
+  If two Doom instances (or another sound app) write at the same time, their
+  PCM chunks are serialized into the same kernel ring and interleave rather
+  than being mixed per window. Focus-aware audio would require a compositor
+  focus event or a per-client mixer.
 - **No volume control.** Doom applies SFX volume/pan before writing.
 - **PWM consumes one core** while playing; DMA would remove that.
 - **Lazy start.** USB audio stays completely off until the first PCM write,

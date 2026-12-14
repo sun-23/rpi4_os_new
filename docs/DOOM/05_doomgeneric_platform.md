@@ -196,10 +196,21 @@ therefore launches Doom through the compositor:
 - `sh.c` recognises `doom` / `DOOM` / `doom.elf` and writes a `WL_REQ_SPAWN`
   message to fd 4. `wl_term` now keeps fds 3/4 open for its shell child.
 - `compositor.c` handles `WL_REQ_SPAWN` by calling
-  `wl_spawn_client("DOOM.ELF", "DOOM")`, which creates fresh pipes and
-  `dup2()`s them to fds 3 and 4 in the new child.
+  `wl_launch_app("DOOM.ELF", "DOOM")` (a thin wrapper over
+  `wl_spawn_client()`), which creates fresh pipes and `dup2()`s them to fds 3
+  and 4 in the new child.
 - The compositor panel also has a **Doom** button at `x=386..478` that calls
-  `wl_spawn_client("DOOM.ELF", "DOOM")` directly.
+  `wl_launch_app("DOOM.ELF", "DOOM")` directly.
+
+Each launch creates a new client; there is no singleton or
+focus-the-existing-window path. Two Doom windows can therefore run at once,
+each with its own pipes, 640x400 surface, WAD handle, and game state. Input
+goes to the focused window (click a title bar to switch), and the other
+instance keeps running. The compositor supports up to 8 simultaneous clients;
+the kernel `NOFILE` table is 32 so it can hold 7 base fds plus 2 pipe fds per
+client. See `docs/DOOM/07_bringup.md` section 7.5.1 and
+`docs/driver_and_display_improvements.md` section 4.6 for the multi-client
+details and the `/dev/audio` interleaving caveat.
 
 Raw key events are routed through the compositor. `compositor.c` opens
 `/dev/kbd0`, reads `KeyEvent` records, and sends `WL_EVT_RAWKEY` to the

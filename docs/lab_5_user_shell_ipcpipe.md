@@ -30,7 +30,7 @@ In Unix and xv6, a user process never holds a pointer to a hardware device, FAT3
                                      └──────────────────────────────────────────┘
 ```
 
-1. **Per-Process Descriptor Table (`Proc.ofile[NOFILE]`, `NOFILE = 16`):** Maps small integers (`0`, `1`, `2`, ...) to `File *` pointers. Because each `Proc` has its own `ofile[]` array, `fd 1` in `ls.elf` can point to a pipe while `fd 1` in `sh.elf` still points to the UART console.
+1. **Per-Process Descriptor Table (`Proc.ofile[NOFILE]`, `NOFILE = 32`):** Maps small integers (`0`, `1`, `2`, ...) to `File *` pointers. Because each `Proc` has its own `ofile[]` array, `fd 1` in `ls.elf` can point to a pipe while `fd 1` in `sh.elf` still points to the UART console. The table was raised from 16 to 32 so the compositor can keep 8 Wayland clients open: it uses 7 base descriptors plus 2 pipe descriptors per client (23 for a full desktop).
 
 
 2. **System-Wide Open File Table (`ftable.file[NFILE]`, `NFILE = 128`):** Holds the mutable stream state—specifically the current byte offset `off` for `FD_FAT32` files, read/write permission flags (`readable`, `writable`), and a reference count `ref` protected by `ftable.lock`.
@@ -206,7 +206,7 @@ Lab 5 builds a POSIX/xv6-style Virtual File System (VFS) descriptor layer, lock-
 
 ## 1. Unified File Descriptor Table (`file.h` & `file.c`)
 
-In Lab 4, `SYS_read` and `SYS_write` talked directly to PL011 UART0. Lab 5 introduces a unified `File` abstraction (`NFILE = 128` system-wide open file descriptions) and a per-process descriptor table `File *ofile[NOFILE]` (`NOFILE = 16`) so `read()` and `write()` operate polymorphically across consoles, pipes, and FAT32 files[cite: 20, 21]:
+In Lab 4, `SYS_read` and `SYS_write` talked directly to PL011 UART0. Lab 5 introduces a unified `File` abstraction (`NFILE = 128` system-wide open file descriptions) and a per-process descriptor table `File *ofile[NOFILE]` (`NOFILE = 32`) so `read()` and `write()` operate polymorphically across consoles, pipes, and FAT32 files[cite: 20, 21]:
 
 | `FileType` | Backing Resource | `file_read()` Behavior | `file_write()` Behavior |
 | :--- | :--- | :--- | :--- |
