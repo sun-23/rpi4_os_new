@@ -69,5 +69,6 @@ void wakeup(void *chan);
 void kthread_exit(int status) NO_RETURN;
 
 // Lab 4 user-process lifecycle
+#define WNOHANG 1
 int kfork(void);
-int kwait(int *status_uva);
+int kwait(int *status_uva, int options);

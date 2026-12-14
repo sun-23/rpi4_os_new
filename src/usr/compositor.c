@@ -17,7 +17,11 @@
 #define EWOULDBLOCK 11
 #endif
 
-#define MAX_SURFACES 6
+#define MAX_SURFACES 8
+// The compositor closes this many inherited fds in a freshly forked client.
+// Must be >= the kernel NOFILE so a new client never keeps another client's
+// pipe ends (or the fb/mouse/kbd fds) open.
+#define MAX_CLIENT_FDS 64
 #define PANEL_H 34
 #define TITLE_H 32
 #define BORDER_W 1
@@ -401,7 +405,29 @@ static void disconnect_client(int slot)
         drag_slot = -1;
 }
 
-static void wl_spawn_client(const char *elf_name, const char *title)
+static void copy_str_bounded(char *dst, const char *src, usize max)
+{
+    usize i = 0;
+    if (src)
+    {
+        for (; i + 1 < max && src[i]; i++)
+            dst[i] = src[i];
+    }
+    dst[i] = '\0';
+}
+
+static void close_fd_pair(int fds[2])
+{
+    if (fds[0] >= 0)
+        close(fds[0]);
+    if (fds[1] >= 0)
+        close(fds[1]);
+    fds[0] = fds[1] = -1;
+}
+
+// Spawns a new Wayland client. Returns the slot index or -1 when no window
+// slot / pipe / process is available.
+static int wl_spawn_client(const char *elf_name, const char *title)
 {
     int slot = -1;
     for (int i = 0; i < MAX_SURFACES; i++)
@@ -413,20 +439,31 @@ static void wl_spawn_client(const char *elf_name, const char *title)
         }
     }
     if (slot < 0)
-        return;
+    {
+        printf("compositor: no free window slot for %s\n", elf_name);
+        return -1;
+    }
 
-    int s2c[2], c2s[2];
-    if (pipe2(s2c, O_NONBLOCK) < 0 || pipe2(c2s, O_NONBLOCK) < 0)
-        return;
+    int s2c[2] = {-1, -1}, c2s[2] = {-1, -1};
+    if (pipe2(s2c, O_NONBLOCK) < 0)
+    {
+        printf("compositor: pipe for %s failed\n", elf_name);
+        return -1;
+    }
+    if (pipe2(c2s, O_NONBLOCK) < 0)
+    {
+        close_fd_pair(s2c);
+        printf("compositor: second pipe for %s failed\n", elf_name);
+        return -1;
+    }
 
     int pid = fork();
     if (pid < 0)
     {
-        close(s2c[0]);
-        close(s2c[1]);
-        close(c2s[0]);
-        close(c2s[1]);
-        return;
+        close_fd_pair(s2c);
+        close_fd_pair(c2s);
+        printf("compositor: fork for %s failed\n", elf_name);
+        return -1;
     }
 
     if (pid == 0)
@@ -435,14 +472,16 @@ static void wl_spawn_client(const char *elf_name, const char *title)
         dup2(s2c[0], 3);  // Compositor -> Client (read)
         dup2(c2s[1], 4);  // Client -> Compositor (write)
 
-        // Close ALL unused pipe fds in child to avoid EOF issues
+        // Close ALL unused pipe fds in child to avoid EOF issues and fd
+        // leakage.  The old loop stopped at 15, which left the pipe fds of
+        // every client beyond the third open across exec.
+        for (int fd = 5; fd < MAX_CLIENT_FDS; fd++)
+            close(fd);
         close(s2c[0]);
         close(s2c[1]);
         close(c2s[0]);
         close(c2s[1]);
 
-        for (int fd = 5; fd < 16; fd++)
-            close(fd);
         const char *argv[] = {elf_name, 0};
         exec(elf_name, argv);
         printf("compositor: exec %s failed\n", elf_name);
@@ -465,10 +504,7 @@ static void wl_spawn_client(const char *elf_name, const char *title)
     c->y = next_spawn_y;
     c->w = 0;
     c->h = 0;
-    if (title)
-        strcpy(c->title, title);
-    else
-        strcpy(c->title, elf_name);
+    copy_str_bounded(c->title, title ? title : elf_name, sizeof(c->title));
 
     next_spawn_x += 36;
     next_spawn_y += 32;
@@ -478,6 +514,16 @@ static void wl_spawn_client(const char *elf_name, const char *title)
         next_spawn_y = 54;
 
     z_order[z_count++] = slot;
+    printf("compositor: spawned %s in slot %d (pid %d)\n", elf_name, slot, pid);
+    return slot;
+}
+
+// Launch a fresh Wayland client for the requested ELF.  Multiple instances
+// of the same application are allowed (including DOOM): each one gets its
+// own window slot, pipe pair and shared-memory surface.
+static int wl_launch_app(const char *elf_name, const char *title)
+{
+    return wl_spawn_client(elf_name, title);
 }
 
 static void send_event(int slot, u32 opcode, int a, int b, int c, int d)
@@ -866,6 +912,17 @@ static void export_bmp(const char *filename)
     close(fd);
 }
 
+// Reap exited client processes so their page tables, kernel stacks and shm
+// references are released immediately instead of piling up as zombies until
+// the 64-entry process table is full.
+static void reap_children(void)
+{
+    int status;
+    while (wait_nohang(&status) > 0)
+    {
+    }
+}
+
 void _start(void)
 {
     printf("compositor: starting...\n");
@@ -922,6 +979,8 @@ void _start(void)
 
     while (1)
     {
+        reap_children();
+
         SysInfo si;
         u64 up_ms = (sysinfo(&si) == 0) ? si.uptime : 0;
         if (up_ms / 1000ULL != last_sec)
@@ -952,7 +1011,8 @@ void _start(void)
                         clients[s].h = req.b;
                         clients[s].shm_id = req.c;
                         clients[s].shm_pixels = (u32 *)mapped;
-                        strcpy(clients[s].title, req.title);
+                        copy_str_bounded(clients[s].title, req.title,
+                                         sizeof(clients[s].title));
                         damage_window(s);
                         need_repaint = true;
                     }
@@ -978,7 +1038,7 @@ void _start(void)
                 {
                     // A client (the terminal shell) asked us to launch a new
                     // application with a fresh Wayland connection.
-                    wl_spawn_client(req.title, "DOOM");
+                    wl_launch_app(req.title, "DOOM");
                     need_repaint = true;
                 }
             }
@@ -1057,11 +1117,20 @@ void _start(void)
                 if (my < PANEL_H)
                 {
                     if (mx >= 148 && mx < 250)
-                        wl_spawn_client("wl_term.elf", "Pi Terminal (sh)");
+                    {
+                        if (wl_launch_app("wl_term.elf", "Pi Terminal (sh)") >= 0)
+                            need_repaint = true;
+                    }
                     else if (mx >= 258 && mx < 376)
-                        wl_spawn_client("wl_paint.elf", "Wayland Paint");
+                    {
+                        if (wl_launch_app("wl_paint.elf", "Wayland Paint") >= 0)
+                            need_repaint = true;
+                    }
                     else if (mx >= 386 && mx < 478)
-                        wl_spawn_client("DOOM.ELF", "DOOM");
+                    {
+                        if (wl_launch_app("DOOM.ELF", "DOOM") >= 0)
+                            need_repaint = true;
+                    }
                     else if (mx >= (int)fb.width - 162 && mx < (int)fb.width - 6)
                     {
                         cursor_restore();

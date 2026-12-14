@@ -842,7 +842,8 @@ void handle_sync_c(Trapframe *tf)
             ret = sys_execve(tf);
             break;
         case SYS_wait4:
-            ret = kwait((int *)tf->regs[0]);
+            // x0 = status pointer, x1 = options (WNOHANG)
+            ret = kwait((int *)tf->regs[0], (int)tf->regs[1]);
             break;
         case SYS_sysinfo:
             ret = sys_sysinfo(tf);

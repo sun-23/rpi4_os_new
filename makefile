@@ -128,8 +128,12 @@ $(BUILD_DIR)/kernel/%.o: $(KERN_DIR)/%.S
 	@mkdir -p $(dir $@)
 	$(AS) $(ASFLAGS) -c $< -o $@
 
-# Compile kernel C sources
-$(BUILD_DIR)/kernel/%.o: $(KERN_DIR)/%.c
+# Compile kernel C sources.  Kernel headers are shared by every object, so a
+# header change (e.g. a struct layout in proc.h/file.h) must rebuild them all.
+# Without this dependency an incremental build mixes old and new Proc layouts
+# and crashes in kexec().
+KERN_HDRS := $(wildcard $(KERN_DIR)/*.h)
+$(BUILD_DIR)/kernel/%.o: $(KERN_DIR)/%.c $(KERN_HDRS)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -156,7 +160,8 @@ $(BOOT_KERNEL): $(TARGET_IMG)
 # 	@mkdir -p $(dir $@)
 # 	$(CC) $(USR_CFLAGS) $(USR_LDFLAGS) $< -o $@
 
-$(BUILD_DIR)/usr/%.elf: $(USR_DIR)/%.c $(USR_DIR)/ulib.c $(USR_DIR)/libc/libc.c $(USR_DIR)/wl_client.c $(USR_DIR)/user.ld
+USR_HDRS := $(wildcard $(USR_DIR)/*.h) $(wildcard $(USR_DIR)/libc/include/*.h)
+$(BUILD_DIR)/usr/%.elf: $(USR_DIR)/%.c $(USR_DIR)/ulib.c $(USR_DIR)/libc/libc.c $(USR_DIR)/wl_client.c $(USR_DIR)/user.ld $(USR_HDRS)
 	@mkdir -p $(dir $@)
 	$(CC) $(USR_CFLAGS) $(USR_LDFLAGS) $< $(USR_DIR)/ulib.c $(USR_DIR)/libc/libc.c $(USR_DIR)/wl_client.c -o $@
 

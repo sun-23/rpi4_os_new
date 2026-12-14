@@ -286,6 +286,18 @@ static void emmc_delay_us(u32 us)
         asm volatile("nop");
 }
 
+/*That pause is the WAD slurp, and the real cause is the SD clock divider.
+emmc_clock_div() was returning an already-encoded CONTROL1 field, and emmc_set_clock() encoded it again. With a 100 MHz base clock, the "25 MHz" setting became:
+
+intended divider N = 2 → 25 MHz
+double-encoded N = 512 → ~97.7 kHz
+At ~98 kHz a 4 MB WAD takes roughly 85 seconds to transfer, which is exactly the stall you see at adding DOOM1.WAD. All the earlier command-count fixes helped, but they could not overcome a bus running ~250× slower than requested.
+
+Fixed emmc_clock_div() now returns the raw divider (2 for 25 MHz from 100 MHz); emmc_set_clock() does the single CONTROL1 encoding.
+Added actual clock logs so this is visible.
+On the Pi 4 with the EMMC2 base at 100 MHz you should now see:
+emmc2: ident clock 390625 Hz (div=128)
+emmc2: data clock 25000000 Hz (div=2)*/
 // Convert a target SD clock into the SDHCI 10-bit divider field. This matches
 // the power-of-two divider selection used by Circle, which is required for the
 // BCM2711 EMMC2 controller (base clock is commonly 100 MHz, not 200 MHz).

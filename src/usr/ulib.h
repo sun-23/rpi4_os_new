@@ -124,7 +124,9 @@ int pipe2(int fds[2], int flags);
 int dup2(int oldfd, int newfd);
 int fork(void);
 int exec(const char *path, const char *const argv[]);
+#define WNOHANG 1
 int wait(int *status);
+int wait_nohang(int *status);
 void exit(int status) __attribute__((noreturn));
 int getpid(void);
 int getdents(int fd, DirEntry *buf, int max);

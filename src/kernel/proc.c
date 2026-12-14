@@ -413,7 +413,7 @@ void kthread_exit(int status)
     PANIC();
 }
 
-int kwait(int *status_uva)
+int kwait(int *status_uva, int options)
 {
     Proc *p = myproc();
     acquire(&wait_lock);
@@ -459,7 +459,7 @@ int kwait(int *status_uva)
             release(&np->lock);
         }
 
-        if (!havekids || p->killed)
+        if ((options & WNOHANG) || !havekids || p->killed)
         {
             release(&wait_lock);
             return -1;

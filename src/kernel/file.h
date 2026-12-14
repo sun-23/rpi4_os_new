@@ -4,7 +4,9 @@
 #include "fat32.h"
 #include "spinlock.h"
 
-#define NOFILE 16
+// Each Wayland client costs the compositor two pipe fds.  With only 16 fds
+// the compositor ran out after 3-4 windows and every further spawn failed.
+#define NOFILE 32
 #define NFILE 128
 
 #define O_RDONLY 0x000

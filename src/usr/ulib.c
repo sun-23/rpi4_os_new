@@ -87,6 +87,7 @@ int dup2(int oldfd, int newfd) { return (int)syscall3(24, (u64)oldfd, (u64)newfd
 int fork(void) { return (int)syscall3(220, 0, 0, 0); }
 int exec(const char *path, const char *const argv[]) { return (int)syscall3(221, (u64)path, (u64)argv, 0); }
 int wait(int *status) { return (int)syscall3(260, (u64)status, 0, 0); }
+int wait_nohang(int *status) { return (int)syscall3(260, (u64)status, WNOHANG, 0); }
 int getpid(void) { return (int)syscall3(172, 0, 0, 0); }
 int getdents(int fd, DirEntry *buf, int max) { return (int)syscall3(61, (u64)fd, (u64)buf, (u64)max); }
 int sysinfo(SysInfo *info) { return (int)syscall3(400, (u64)info, 0, 0); }
