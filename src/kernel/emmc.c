@@ -111,12 +111,36 @@ u64 emmc_base = 0;
 #define ACMD_SEND_OP_COND ((41U << 24) | (2U << 16))
 
 // ADMA2 descriptor (8 bytes, 32-bit addressing)
+// typedef struct
+// {
+//     u32 addr;
+//     u16 len;
+//     u16 attr;
+// } __attribute__((packed)) Adma2Desc;
+/*this is wrong. The ADMA2 32-bit descriptor field order is wrong.
+
+Per the SDHCI spec and every working driver (Linux sdhci_adma2_32_desc, U-Boot sdhci_adma_desc), the 8-byte descriptor is:
+
+offset 0: attribute (16-bit)
+offset 2: length    (16-bit)
+offset 4: address   (32-bit)
+
+So when the controller fetched your first descriptor, it interpreted:
+
+attribute = the low 16 bits of mbr's physical address (usually 0x…0, so VALID bit 0 is clear → invalid descriptor),
+length = the high 16 bits of that address,
+address = (attr << 16) | len, i.e. garbage.
+That is why lba=0 count=1 fails immediately with data_irpt=0x2008000 (bit 25 = ADMA error, bit 19 = command-index error as a side effect of the abort) even though the command itself completed (cmd_irpt=0x1), and why the driver permanently disables ADMA.
+
+Fix is to match the spec layout:
+*/
+
 typedef struct
 {
-    u32 addr;
-    u16 len;
     u16 attr;
-} __attribute__((packed)) Adma2Desc;
+    u16 len;
+    u32 addr;
+} __attribute__((packed)) Adma2Desc;   // 8 bytes, addr at offset 4
 
 #define ADMA2_VALID (1U << 0)
 #define ADMA2_END (1U << 1)
@@ -301,7 +325,10 @@ static u32 emmc_clock_div(u32 base_clock, u32 target_rate)
     if (divisor > 0x3FFU)
         divisor = 0x3FFU;
 
-    return ((divisor & 0xFFU) << 8) | (((divisor >> 8) & 0x3U) << 6);
+    // Return the raw divider. emmc_set_clock() encodes the low 8 bits into
+    // CONTROL1[15:8] and the upper 2 bits into CONTROL1[7:6]; the resulting
+    // clock is base / (2 * divisor).
+    return divisor;
 }
 
 static bool emmc_set_clock(u32 div)
@@ -501,11 +528,14 @@ static bool emmc_try_init(u64 base)
     emmc_speed_step = 0;
 
     // Set 400 kHz identification clock.
-    if (!emmc_set_clock(emmc_clock_div(base_clock, 400000)))
+    u32 ident_div = emmc_clock_div(base_clock, 400000);
+    if (!emmc_set_clock(ident_div))
     {
         kprintf("emmc2: clock stabilization failed\n");
         return false;
     }
+    kprintf("emmc2: ident clock %u Hz (div=%u)\n",
+            base_clock / (2U * (ident_div ? ident_div : 1U)), ident_div);
 
     device_put_u32(EMMC_IRPT_EN, 0);
     device_put_u32(EMMC_IRPT_MASK, 0xFFFFFFFFU);
@@ -603,7 +633,10 @@ static bool emmc_try_init(u64 base)
         }
     }
 
-    emmc_set_clock(emmc_clock_div(base_clock, 25000000));
+    u32 data_div = emmc_clock_div(base_clock, 25000000);
+    emmc_set_clock(data_div);
+    kprintf("emmc2: data clock %u Hz (div=%u)\n",
+            base_clock / (2U * (data_div ? data_div : 1U)), data_div);
 
     kprintf("emmc2: SD card ready (RCA=0x%x, %s)\n",
             card_rca, is_sdhc ? "SDHC/SDXC" : "SDSC");
@@ -714,6 +747,31 @@ bool emmc_read_blocks(u32 lba, u32 count, void *buf)
         {
             emmc_log_read_failure("PIO read", lba, count, false);
             emmc_reset_data();
+
+            // Some cards/controllers reject a long CMD_READ_MULTI. A
+            // single-sector CMD_READ_SINGLE is the transfer that always
+            // works, so degrade to it before sacrificing the bus clock.
+            if (count > 1)
+            {
+                u32 step = is_sdhc ? 1U : SECTOR_SIZE;
+                bool all = true;
+                for (u32 b = 0; b < count; b++)
+                {
+                    if (!emmc_read_pio(addr + b * step, 1,
+                                       (u8 *)buf + b * SECTOR_SIZE))
+                    {
+                        all = false;
+                        break;
+                    }
+                }
+                if (all)
+                {
+                    ok = true;
+                    break;
+                }
+                emmc_reset_data();
+            }
+
             if (emmc_next_speed())
                 continue;
             break;

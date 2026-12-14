@@ -890,6 +890,32 @@ int sprintf(char *buf, const char *fmt, ...)
 
 int vfprintf(FILE *f, const char *fmt, va_list ap)
 {
+    // Format into a small buffer and issue one write per call. The old
+    // per-character fputc() path turned every Doom startup line into dozens
+    // of pipe writes, and the terminal repainted for each one.
+    char buf[512];
+    va_list copy;
+    __builtin_va_copy(copy, ap);
+    int n = vsnprintf(buf, sizeof(buf), fmt, copy);
+    __builtin_va_end(copy);
+
+    if (n >= 0 && (usize)n < sizeof(buf))
+    {
+        usize off = 0;
+        while (off < (usize)n)
+        {
+            i64 w = write(f->fd, buf + off, (usize)n - off);
+            if (w <= 0)
+            {
+                f->error = 1;
+                return -1;
+            }
+            off += (usize)w;
+        }
+        return n;
+    }
+
+    // Rare long line: fall back to the streaming formatter.
     Out o;
     o.buf = NULL;
     o.cap = 0;

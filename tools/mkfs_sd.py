@@ -49,6 +49,10 @@ MB = 1024 * 1024
 AUTO_SLACK_MB = 8
 DEFAULT_BOOT_MB = 40            # comfortably above the FAT32 minimum (~34 MiB)
 DEFAULT_ROOT_MB = 64            # minimum auto-sized root volume
+# Always leave free slots in the root directory. Without this, a root filled to
+# an exact cluster boundary has no 0x00/0xE5 end marker, and creating a file
+# fails because the on-disk directory never has an empty entry to reuse.
+ROOT_DIR_SLACK_ENTRIES = 8
 
 
 def align_up(value: int, alignment: int) -> int:
@@ -153,7 +157,11 @@ class Fat32Volume:
             self.files.append((name, data, path))
 
         root_clusters = max(
-            1, math.ceil(len(self.files) * 32 / (SECTORS_PER_CLUSTER * SECTOR_SIZE))
+            1,
+            math.ceil(
+                (len(self.files) + ROOT_DIR_SLACK_ENTRIES) * 32
+                / (SECTORS_PER_CLUSTER * SECTOR_SIZE)
+            ),
         )
         next_cluster = ROOT_CLUSTER + root_clusters
         for _, data, _ in self.files:

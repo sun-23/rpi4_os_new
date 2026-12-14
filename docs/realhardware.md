@@ -2,6 +2,8 @@ Running your `xv6-rpi4` kernel on physical **Raspberry Pi 4B (BCM2711)** hardwar
 
 ---
 
+# Plug uHDMI port HDMI0, the HDMI1 is only show rainbow splash screen
+
 ## 1. Building a Flashable SD Image
 ### Two-partition image (boot + root) work!
 

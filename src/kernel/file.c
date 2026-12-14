@@ -229,15 +229,23 @@ isize file_read(File *f, u64 uva, u64 len)
             isize r = fat32_read(&f->fat, kbuf, f->off, chunk);
             if (r <= 0)
                 break;
-            for (isize k = 0; k < r; k++)
+            u64 copied = 0;
+            while (copied < (u64)r)
             {
-                u64 pa = walkaddr_write(p->pagetable, uva + done + (u64)k);
+                // Resolve one user page per iteration and memcpy the whole
+                // run. The old byte loop did a full page-table walk per byte,
+                // which dominates WAD/ELF loading on real hardware.
+                u64 va = uva + done + copied;
+                u64 page_left = PGSIZE - (va & (PGSIZE - 1));
+                u64 n = MIN(page_left, (u64)r - copied);
+                u64 pa = walkaddr_write(p->pagetable, va);
                 if (!pa)
                 {
                     kfree(kbuf);
                     return -1;
                 }
-                *(char *)P2V(pa) = kbuf[k];
+                memcpy((void *)P2V(pa), kbuf + copied, (usize)n);
+                copied += n;
             }
             f->off += (u32)r;
             done += (u64)r;

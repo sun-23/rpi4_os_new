@@ -84,6 +84,16 @@ static struct
     u8 data[SECTOR_SIZE];
 } fat_cache;
 
+// Whole-FAT RAM cache. DOOM seeks around the WAD, so the per-file cluster
+// cursor often restarts at the first cluster. With only a one-sector cache,
+// walking an 8000-cluster chain turns every backward lump read into dozens
+// of SD commands. These images have a few-hundred-KB FAT, so keep it
+// resident and make chain walks pointer arithmetic instead of I/O.
+#define FAT_RAM_MAX_BYTES (2U * 1024U * 1024U)
+static u8 fat_ram_storage[FAT_RAM_MAX_BYTES] __attribute__((aligned(64)));
+static u8 *fat_ram;
+static u32 fat_ram_sectors;
+
 static u32 cluster_to_lba(u32 cluster)
 {
     return fs.data_lba + (cluster - 2) * fs.sectors_per_cluster;
@@ -111,6 +121,9 @@ void fat32_flush(void)
 
 static u8 *get_fat_sector(u32 sec_idx)
 {
+    if (fat_ram && sec_idx < fat_ram_sectors)
+        return fat_ram + sec_idx * SECTOR_SIZE;
+
     if (fat_cache.valid && fat_cache.sec_idx == sec_idx)
         return fat_cache.data;
 
@@ -151,7 +164,22 @@ static bool write_fat_entry(u32 cluster, u32 value)
 
     u32 old = *(u32 *)(sec + ent_off);
     *(u32 *)(sec + ent_off) = (old & 0xF0000000U) | (value & 0x0FFFFFFFU);
-    fat_cache.dirty = true;
+
+    // The RAM FAT is authoritative. Write the modified sector through to
+    // both on-disk copies so a crash cannot leave them out of sync.
+    if (fat_ram && sec == fat_ram + sec_idx * SECTOR_SIZE)
+    {
+        for (u32 f = 0; f < num_fats; f++)
+        {
+            u32 lba = fs.fat_lba + f * fs.fat_sectors + sec_idx;
+            if (!emmc_write_blocks(lba, 1, sec))
+                return false;
+        }
+    }
+    else
+    {
+        fat_cache.dirty = true;
+    }
     return true;
 }
 
@@ -426,8 +454,41 @@ static bool fat32_init_locked(void)
     fat_cache.valid = false;
     fat_cache.dirty = false;
 
-    kprintf("fat32: mounted (part_lba=%u, spc=%u, root_clus=%u)\n",
-            fs.part_lba, fs.sectors_per_cluster, fs.root_cluster);
+    // Keep the whole first FAT copy resident so cluster-chain walks do not
+    // turn into thousands of 512-byte SD reads. Read in 4 KB chunks: the
+    // BCM2711 EMMC2 ADMA engine stalls on long descriptor chains, while a
+    // two-descriptor 4 KB transfer is reliable. Fall back to the one-sector
+    // cache if the FAT is larger than the static buffer.
+    fat_ram = NULL;
+    fat_ram_sectors = 0;
+    u32 fat_bytes = fs.fat_sectors * SECTOR_SIZE;
+    if (fat_bytes <= sizeof(fat_ram_storage))
+    {
+        u32 done = 0;
+        bool ok = true;
+        while (done < fs.fat_sectors)
+        {
+            u32 chunk = fs.fat_sectors - done;
+            if (chunk > 8)
+                chunk = 8;
+            if (!emmc_read_blocks(fs.fat_lba + done, chunk,
+                                  fat_ram_storage + done * SECTOR_SIZE))
+            {
+                ok = false;
+                break;
+            }
+            done += chunk;
+        }
+        if (ok)
+        {
+            fat_ram = fat_ram_storage;
+            fat_ram_sectors = fs.fat_sectors;
+        }
+    }
+
+    kprintf("fat32: mounted (part_lba=%u, spc=%u, root_clus=%u, fat_ram=%s)\n",
+            fs.part_lba, fs.sectors_per_cluster, fs.root_cluster,
+            fat_ram ? "on" : "off");
     return true;
 }
 
@@ -596,7 +657,18 @@ static bool fat32_create_locked(const char *path, bool truncate, FatFile *out)
                 }
             }
         }
-        clus = next_cluster(clus);
+
+        u32 nxt = next_cluster(clus);
+        if (nxt >= 2 && nxt < 0x0FFFFFF8U)
+        {
+            clus = nxt;
+            continue;
+        }
+
+        u32 grown = alloc_cluster(clus, true);
+        if (grown < 2)
+            return false;
+        clus = grown;
     }
     return false;
 }
@@ -843,16 +915,24 @@ static isize fat32_read_locked(FatFile *file, void *dst, u32 offset, u32 len)
     u8 sec[SECTOR_SIZE];
     u32 read_total = 0;
 
+    // A file is a chain of clusters, and on this image each cluster is only
+    // 512 bytes, so a 4 KB fread() would otherwise need eight separate
+    // one-sector commands. While consecutive clusters are physically
+    // contiguous (next_cluster(c) == c + 1, which also makes their LBAs
+    // contiguous), read the whole run with one multi-block transfer.
+    // 8 sectors (4 KB) matches the page-sized bounce buffer and keeps the
+    // ADMA descriptor chain short enough for the BCM2711 EMMC2 engine.
+    u32 max_run_secs = 8;
+
     while (read_total < len && clus >= 2 && clus < 0x0FFFFFF8U)
     {
-        u32 lba = cluster_to_lba(clus);
         u32 start_sec = clus_off / SECTOR_SIZE;
         u32 sec_off = clus_off % SECTOR_SIZE;
 
         // If the read starts mid-sector, fetch that sector separately.
-        if (sec_off != 0 && start_sec < fs.sectors_per_cluster)
+        if (sec_off != 0)
         {
-            if (!emmc_read_blocks(lba + start_sec, 1, sec))
+            if (!emmc_read_blocks(cluster_to_lba(clus) + start_sec, 1, sec))
                 return -1;
             u32 chunk = SECTOR_SIZE - sec_off;
             if (chunk > len - read_total)
@@ -860,47 +940,102 @@ static isize fat32_read_locked(FatFile *file, void *dst, u32 offset, u32 len)
             memcpy(out + read_total, sec + sec_off, chunk);
             read_total += chunk;
             start_sec++;
+            clus_off = start_sec * SECTOR_SIZE;
+
+            if (read_total >= len)
+                break;
+
+            if (start_sec >= fs.sectors_per_cluster)
+            {
+                clus = next_cluster(clus);
+                if (clus < 2 || clus >= 0x0FFFFFF8U)
+                    return -1;
+                idx++;
+                clus_off = 0;
+                continue;
+            }
         }
 
-        // Read the remaining whole sectors of this cluster in one multi-block
-        // command. This is the hot path for WAD and ELF loading.
-        while (read_total < len && start_sec < fs.sectors_per_cluster)
+        // Sector-aligned: grow the transfer over whole consecutive clusters
+        // as long as they are contiguous and inside the requested range.
+        u32 run_lba = cluster_to_lba(clus) + start_sec;
+        u32 run_secs = 0;
+        u32 c = clus;
+        u32 s = start_sec;
+        u32 i = idx;
+
+        for (;;)
         {
-            u32 avail = (fs.sectors_per_cluster - start_sec) * SECTOR_SIZE;
-            u32 want = MIN(avail, len - read_total);
-            u32 whole = want / SECTOR_SIZE;
+            u32 avail = fs.sectors_per_cluster - s;
+            u32 need = (len - read_total) / SECTOR_SIZE;
+            u32 remaining = (need > run_secs) ? (need - run_secs) : 0;
+            u32 budget = (run_secs < max_run_secs) ? (max_run_secs - run_secs) : 0;
+            if (remaining > budget)
+                remaining = budget;
+            u32 take = MIN(avail, remaining);
 
-            if (whole)
-            {
-                if (!emmc_read_blocks(lba + start_sec, whole,
-                                      out + read_total))
-                    return -1;
-                read_total += whole * SECTOR_SIZE;
-                start_sec += whole;
-            }
+            run_secs += take;
+            s += take;
 
-            // A final partial sector is read into a bounce buffer so we
-            // never write past the caller's length.
-            if (read_total < len && start_sec < fs.sectors_per_cluster)
-            {
-                if (!emmc_read_blocks(lba + start_sec, 1, sec))
-                    return -1;
-                u32 chunk = MIN((u32)SECTOR_SIZE, len - read_total);
-                memcpy(out + read_total, sec, chunk);
-                read_total += chunk;
-                start_sec++;
-            }
+            if (take < avail || run_secs >= need || run_secs >= max_run_secs)
+                break;
+
+            u32 nxt = next_cluster(c);
+            if (nxt != c + 1 || nxt >= 0x0FFFFFF8U)
+                break;
+
+            c = nxt;
+            s = 0;
+            i++;
         }
 
-        clus_off = 0;
+        if (run_secs)
+        {
+            if (!emmc_read_blocks(run_lba, run_secs, out + read_total))
+                return -1;
+            read_total += run_secs * SECTOR_SIZE;
+        }
+
+        // Move the cursor to the byte after this transfer.
+        if (s >= fs.sectors_per_cluster)
+        {
+            u32 nxt = next_cluster(c);
+            if (nxt < 2 || nxt >= 0x0FFFFFF8U)
+            {
+                if (read_total < len)
+                    return -1;
+                clus = nxt;
+                idx = i + 1;
+                clus_off = 0;
+                break;
+            }
+            clus = nxt;
+            idx = i + 1;
+            clus_off = 0;
+        }
+        else
+        {
+            clus = c;
+            idx = i;
+            clus_off = s * SECTOR_SIZE;
+        }
 
         if (read_total >= len)
             break;
 
-        clus = next_cluster(clus);
-        if (clus < 2 || clus >= 0x0FFFFFF8U)
-            return -1;
-        idx++;
+        // A final partial sector is read into a bounce buffer so we never
+        // write past the caller's length. Runs that stopped at a
+        // non-contiguous cluster continue from the cursor above.
+        u32 remain = len - read_total;
+        if (remain < SECTOR_SIZE)
+        {
+            u32 lba = cluster_to_lba(clus) + clus_off / SECTOR_SIZE;
+            if (!emmc_read_blocks(lba, 1, sec))
+                return -1;
+            memcpy(out + read_total, sec, remain);
+            read_total += remain;
+            break;
+        }
     }
 
     // Remember the cluster that contains the next byte after this read.

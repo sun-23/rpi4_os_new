@@ -15,8 +15,16 @@
 // DESCRIPTION:
 //	WAD I/O functions.
 //
+// The xv6-rpi4 port reads the whole WAD into RAM once. DOOM seeks around
+// the WAD for almost every lump, and on a real SD card that turns into
+// thousands of small block-device commands. A 4 MB WAD fits easily next to
+// the 16 MB zone, and w_wad.c already knows how to use a mapped file
+// (lump accesses become direct pointers instead of copies).
+//
 
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "m_misc.h"
 #include "w_file.h"
@@ -25,7 +33,7 @@
 typedef struct
 {
     wad_file_t wad;
-    FILE *fstream;
+    byte *data;
 } stdc_wad_file_t;
 
 extern wad_file_class_t stdc_wad_file;
@@ -34,6 +42,8 @@ static wad_file_t *W_StdC_OpenFile(char *path)
 {
     stdc_wad_file_t *result;
     FILE *fstream;
+    long length;
+    byte *data;
 
     fstream = fopen(path, "rb");
 
@@ -42,13 +52,36 @@ static wad_file_t *W_StdC_OpenFile(char *path)
         return NULL;
     }
 
-    // Create a new stdc_wad_file_t to hold the file handle.
+    length = M_FileLength(fstream);
+    if (length <= 0)
+    {
+        fclose(fstream);
+        return NULL;
+    }
+
+    data = (byte *) malloc((size_t) length);
+    if (data == NULL)
+    {
+        fclose(fstream);
+        return NULL;
+    }
+
+    fseek(fstream, 0, SEEK_SET);
+    if (fread(data, 1, (size_t) length, fstream) != (size_t) length)
+    {
+        free(data);
+        fclose(fstream);
+        return NULL;
+    }
+    fclose(fstream);
+
+    // Create a new stdc_wad_file_t to hold the resident copy.
 
     result = Z_Malloc(sizeof(stdc_wad_file_t), PU_STATIC, 0);
     result->wad.file_class = &stdc_wad_file;
-    result->wad.mapped = NULL;
-    result->wad.length = M_FileLength(fstream);
-    result->fstream = fstream;
+    result->wad.mapped = data;
+    result->wad.length = (unsigned int) length;
+    result->data = data;
 
     return &result->wad;
 }
@@ -59,28 +92,29 @@ static void W_StdC_CloseFile(wad_file_t *wad)
 
     stdc_wad = (stdc_wad_file_t *) wad;
 
-    fclose(stdc_wad->fstream);
+    free(stdc_wad->data);
     Z_Free(stdc_wad);
 }
 
-// Read data from the specified position in the file into the 
-// provided buffer.  Returns the number of bytes read.
+// Read data from the specified position in the resident copy.
 
 size_t W_StdC_Read(wad_file_t *wad, unsigned int offset,
                    void *buffer, size_t buffer_len)
 {
-    stdc_wad_file_t *stdc_wad;
     size_t result;
 
-    stdc_wad = (stdc_wad_file_t *) wad;
+    if (wad->mapped == NULL || offset >= wad->length)
+    {
+        return 0;
+    }
 
-    // Jump to the specified position in the file.
+    result = buffer_len;
+    if (result > (size_t) wad->length - offset)
+    {
+        result = (size_t) wad->length - offset;
+    }
 
-    fseek(stdc_wad->fstream, offset, SEEK_SET);
-
-    // Read into the buffer.
-
-    result = fread(buffer, 1, buffer_len, stdc_wad->fstream);
+    memcpy(buffer, wad->mapped + offset, result);
 
     return result;
 }
@@ -92,5 +126,3 @@ wad_file_class_t stdc_wad_file =
     W_StdC_CloseFile,
     W_StdC_Read,
 };
-
-
