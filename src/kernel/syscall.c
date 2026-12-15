@@ -14,6 +14,7 @@
 #include "string.h"
 #include "pwm_audio.h"
 #include "fat32.h"
+#include "power.h"
 
 #define USER_MMAP_BASE 0x40000000ULL
 
@@ -871,6 +872,14 @@ void handle_sync_c(Trapframe *tf)
             break;
         case SYS_yield:
             yield();
+            ret = 0;
+            break;
+        case SYS_shutdown:
+            power_off();
+            ret = 0;
+            break;
+        case SYS_reboot:
+            reboot();
             ret = 0;
             break;
         default:

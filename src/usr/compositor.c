@@ -570,6 +570,12 @@ static void draw_top_panel(u64 uptime_ms)
     back_text(395, 10, "D", COL_TEXT_LIGHT);
     back_text(412, 7, "Doom", COL_TEXT_LIGHT);
 
+    // Power controls
+    back_rect(500, 4, 96, 26, COL_BTN_BG);
+    back_text(512, 7, "Reboot", COL_TEXT_LIGHT);
+    back_rect(604, 4, 116, 26, 0xFF7F1D1D);
+    back_text(616, 7, "Shutdown", COL_TEXT_LIGHT);
+
     // Save BMP button on right
     int bx = (int)fb.width - 162;
     back_rect(bx, 4, 156, 26, COL_BTN_BG);
@@ -1130,6 +1136,16 @@ void _start(void)
                     {
                         if (wl_launch_app("DOOM.ELF", "DOOM") >= 0)
                             need_repaint = true;
+                    }
+                    else if (mx >= 500 && mx < 596)
+                    {
+                        printf("compositor: reboot requested\n");
+                        system_reboot();
+                    }
+                    else if (mx >= 604 && mx < 720)
+                    {
+                        printf("compositor: shutdown requested\n");
+                        system_shutdown();
                     }
                     else if (mx >= (int)fb.width - 162 && mx < (int)fb.width - 6)
                     {

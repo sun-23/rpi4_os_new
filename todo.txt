@@ -1,2 +1,11 @@
 ok fix :file system create file still not work (testfat.elf, save screen.bmp),
 ok fix :the serial and terminal is share console input making bug.
+ok reboot, shutdown: see docs/shutdown_reboot.md
+
+next todo
+    simple text editor:
+    ethernet: https://forums.raspberrypi.com/viewtopic.php?t=294815, OSI model
+    browser:
+    music player: application music player, /dev/sb sound buffer isolated per application, control via keyboard and button (Sound playback, Continuous visual effects on the screen, Use of a USB keyboard to: Pause/resume the music, Adjust the volume up/down, Quit the program.) support nonblocking IO via the O_NONBLOCK   
+    video player: https://f.osdev.org/viewtopic.php?t=44281, ffmpeg? or someting else?
+    .nes emulator:

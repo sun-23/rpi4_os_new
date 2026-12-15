@@ -417,9 +417,21 @@ static void run_cmd(char *line)
             printf("sh: DOOM needs the Wayland compositor\n");
         return;
     }
+    if (strcmp(argv[0], "reboot") == 0)
+    {
+        printf("sh: rebooting...\n");
+        system_reboot();
+        return;
+    }
+    if (strcmp(argv[0], "shutdown") == 0 || strcmp(argv[0], "poweroff") == 0)
+    {
+        printf("sh: shutting down...\n");
+        system_shutdown();
+        return;
+    }
     if (strcmp(argv[0], "help") == 0)
     {
-        printf("Built-ins: help, echo, pwd, cd, mkdir, rm, cp, ps, top, mem, doom, exit\n");
+        printf("Built-ins: help, echo, pwd, cd, mkdir, rm, cp, ps, top, mem, doom, reboot, shutdown, exit\n");
         printf("External: ls, cat <file>, tone | Pipes: cmd1 | cmd2 | Bg: &\n");
         return;
     }

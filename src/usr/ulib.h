@@ -52,6 +52,8 @@ typedef unsigned long usize;
 #define SYS_yield 406
 #define SYS_lseek 407
 #define SYS_fb_flip 413
+#define SYS_shutdown 414
+#define SYS_reboot 415
 
 #define SEEK_SET 0
 #define SEEK_CUR 1
@@ -108,6 +110,8 @@ void *mmap(void *addr, usize length, int prot, int flags, int fd, u64 offset);
 int fb_flush(int x, int y, int w, int h);
 int fb_flip(void);
 void yield(void);
+void system_shutdown(void) __attribute__((noreturn));
+void system_reboot(void) __attribute__((noreturn));
 i64 lseek(int fd, i64 offset, int whence);
 
 i64 read(int fd, void *buf, usize len);

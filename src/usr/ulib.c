@@ -67,6 +67,20 @@ void yield(void)
     syscall3(SYS_yield, 0, 0, 0);
 }
 
+void system_shutdown(void)
+{
+    syscall1(SYS_shutdown, 0);
+    for (;;)
+        syscall3(SYS_yield, 0, 0, 0);
+}
+
+void system_reboot(void)
+{
+    syscall1(SYS_reboot, 0);
+    for (;;)
+        syscall3(SYS_yield, 0, 0, 0);
+}
+
 i64 lseek(int fd, i64 offset, int whence)
 {
     return syscall3(SYS_lseek, (u64)fd, (u64)offset, (u64)whence);
