@@ -33,6 +33,12 @@
 #define SYS_fb_flip 413
 #define SYS_shutdown 414
 #define SYS_reboot 415
+#define SYS_net_info 416
+#define SYS_net_dhcp 417
+#define SYS_net_ping 418
+#define SYS_net_http 419
+#define SYS_net_config 420
+#define SYS_net_configured 421
 
 typedef struct
 {

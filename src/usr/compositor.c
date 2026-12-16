@@ -57,6 +57,7 @@ typedef struct
     int shm_id;
     u32 *shm_pixels;
     int x, y, w, h;
+    bool resizable;
     char title[24];
 } WlClientSlot;
 
@@ -86,6 +87,31 @@ static int drag_off_x = 0;
 static int drag_off_y = 0;
 static int next_spawn_x = 30;
 static int next_spawn_y = 54;
+
+static int resize_slot = -1;
+static int resize_mx0 = 0;
+static int resize_my0 = 0;
+static int resize_w0 = 0;
+static int resize_h0 = 0;
+static int resize_new_w = 0;
+static int resize_new_h = 0;
+
+static void clamp_surface_size(int *w, int *h)
+{
+    if (*w < 320)
+        *w = 320;
+    if (*h < 200)
+        *h = 200;
+    // The compositor's shared-memory regions are capped at 512 pages
+    // (2 MiB); keep a little headroom.
+    while ((u64)(*w) * (u64)(*h) > 500000ULL)
+    {
+        if (*w > *h)
+            (*w)--;
+        else
+            (*h)--;
+    }
+}
 
 static const u8 cursor_sprite[CUR_H][CUR_W] = {
     {1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
@@ -500,6 +526,7 @@ static int wl_spawn_client(const char *elf_name, const char *title)
     c->surface_id = 0;
     c->shm_id = -1;
     c->shm_pixels = 0;
+    c->resizable = false;
     c->x = next_spawn_x;
     c->y = next_spawn_y;
     c->w = 0;
@@ -576,6 +603,10 @@ static void draw_top_panel(u64 uptime_ms)
     back_rect(604, 4, 116, 26, 0xFF7F1D1D);
     back_text(616, 7, "Shutdown", COL_TEXT_LIGHT);
 
+    // Web browser launcher
+    back_rect(728, 4, 92, 26, COL_BTN_BG);
+    back_text(742, 7, "Web", COL_TEXT_LIGHT);
+
     // Save BMP button on right
     int bx = (int)fb.width - 162;
     back_rect(bx, 4, 156, 26, COL_BTN_BG);
@@ -620,6 +651,15 @@ static void draw_surface_window(int slot, bool focused)
     // Close button [X]
     back_rect(c->x + c->w - 30, c->y + 4, 24, 24, COL_CLOSE_BG);
     back_text(c->x + c->w - 25, c->y + 6, "X", COL_TEXT_LIGHT);
+
+    // Resize grip at the bottom-right of the surface.
+    if (c->resizable)
+    {
+        for (int i = 0; i < 3; i++)
+            back_rect(c->x + c->w - 6 - i * 5,
+                      c->y + TITLE_H + c->h - 6,
+                      3, 3, 0xFF64748B);
+    }
 
     // Zero-copy blit directly from Client's shared memory pages into Backbuffer
     int cy0 = c->y + TITLE_H;
@@ -1007,6 +1047,12 @@ void _start(void)
             {
                 if (req.opcode == WL_REQ_CREATE_SURFACE)
                 {
+                    int old_shm = clients[s].shm_id;
+                    int old_w = clients[s].w;
+                    int old_h = clients[s].h;
+                    if (clients[s].active && old_w > 0 && old_h > 0)
+                        damage_window_at(clients[s].x, clients[s].y, old_w, old_h);
+
                     void *mapped = shm_map(req.c);
                     printf("compositor: create surface id=%d %dx%d shm=%d mapped=0x%x\n",
                            req.surface_id, req.a, req.b, req.c, mapped);
@@ -1017,8 +1063,12 @@ void _start(void)
                         clients[s].h = req.b;
                         clients[s].shm_id = req.c;
                         clients[s].shm_pixels = (u32 *)mapped;
-                        copy_str_bounded(clients[s].title, req.title,
-                                         sizeof(clients[s].title));
+                        clients[s].resizable = (req.d != 0);
+                        if (req.title[0])
+                            copy_str_bounded(clients[s].title, req.title,
+                                             sizeof(clients[s].title));
+                        if (old_shm >= 0 && old_shm != req.c)
+                            shm_destroy(old_shm);
                         damage_window(s);
                         need_repaint = true;
                     }
@@ -1147,6 +1197,11 @@ void _start(void)
                         printf("compositor: shutdown requested\n");
                         system_shutdown();
                     }
+                    else if (mx >= 728 && mx < 820)
+                    {
+                        if (wl_launch_app("wl_browser.elf", "Web Browser") >= 0)
+                            need_repaint = true;
+                    }
                     else if (mx >= (int)fb.width - 162 && mx < (int)fb.width - 6)
                     {
                         cursor_restore();
@@ -1169,7 +1224,19 @@ void _start(void)
                             z_bring_to_front(slot);
                             need_repaint = true;
 
-                            if (my < c->y + TITLE_H)
+                            if (c->resizable &&
+                                mx >= c->x + c->w - 16 &&
+                                my >= c->y + TITLE_H + c->h - 16)
+                            {
+                                resize_slot = slot;
+                                resize_mx0 = mx;
+                                resize_my0 = my;
+                                resize_w0 = c->w;
+                                resize_h0 = c->h;
+                                resize_new_w = c->w;
+                                resize_new_h = c->h;
+                            }
+                            else if (my < c->y + TITLE_H)
                             {
                                 if (mx >= c->x + c->w - 30)
                                 {
@@ -1195,17 +1262,42 @@ void _start(void)
 
             if (left_released)
             {
-                drag_slot = -1;
-                if (z_count > 0)
+                if (resize_slot >= 0)
                 {
-                    int top = z_order[z_count - 1];
-                    WlClientSlot *c = &clients[top];
-                    send_event(top, WL_EVT_POINTER_BUTTON,
-                               mx - c->x, my - (c->y + TITLE_H), ev.buttons, 0);
+                    int slot = resize_slot;
+                    WlClientSlot *c = &clients[slot];
+                    int old_w = c->w;
+                    int old_h = c->h;
+                    damage_window_at(c->x, c->y, old_w, old_h);
+                    c->w = resize_new_w;
+                    c->h = resize_new_h;
+                    damage_window_at(c->x, c->y, c->w, c->h);
+                    send_event(slot, WL_EVT_RESIZE, c->w, c->h, 0, 0);
+                    resize_slot = -1;
+                    need_repaint = true;
+                }
+                else
+                {
+                    drag_slot = -1;
+                    if (z_count > 0)
+                    {
+                        int top = z_order[z_count - 1];
+                        WlClientSlot *c = &clients[top];
+                        send_event(top, WL_EVT_POINTER_BUTTON,
+                                   mx - c->x, my - (c->y + TITLE_H), ev.buttons, 0);
+                    }
                 }
             }
 
-            if (drag_slot >= 0 && clients[drag_slot].active)
+            if (resize_slot >= 0)
+            {
+                int nw = resize_w0 + (mx - resize_mx0);
+                int nh = resize_h0 + (my - resize_my0);
+                clamp_surface_size(&nw, &nh);
+                resize_new_w = nw;
+                resize_new_h = nh;
+            }
+            else if (drag_slot >= 0 && clients[drag_slot].active)
             {
                 int old_x = clients[drag_slot].x;
                 int old_y = clients[drag_slot].y;

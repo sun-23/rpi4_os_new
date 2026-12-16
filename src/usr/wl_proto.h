@@ -22,6 +22,7 @@ enum
     WL_EVT_KEY = 3,            // a=ascii_char
     WL_EVT_CLOSE = 4,
     WL_EVT_RAWKEY = 5,         // a=usage, b=pressed, c=modifiers
+    WL_EVT_RESIZE = 6,         // a=new_w, b=new_h
 };
 
 typedef struct

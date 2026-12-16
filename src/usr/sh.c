@@ -309,6 +309,288 @@ static int cp_file(const char *src, const char *dst)
     return 0;
 }
 
+static char browser_page[65536];
+
+static void browser_flush(char *line, int *col)
+{
+    if (*col == 0)
+        return;
+    line[*col] = 0;
+    printf("%s\n", line);
+    *col = 0;
+}
+
+// Case-insensitive HTML tag helpers for the text renderer.
+static char browser_lower(char c)
+{
+    return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+}
+
+static bool browser_ci_prefix(const char *s, const char *t)
+{
+    while (*t)
+    {
+        if (browser_lower(*s) != browser_lower(*t))
+            return false;
+        s++;
+        t++;
+    }
+    return true;
+}
+
+static int browser_find_ci(const char *h, int len, const char *needle, int from)
+{
+    int n = 0;
+    while (needle[n])
+        n++;
+    for (int i = from; i + n <= len; i++)
+        if (browser_ci_prefix(h + i, needle))
+            return i;
+    return -1;
+}
+
+// Minimal HTML -> terminal text renderer: drop tags, scripts and styles,
+// decode the common entities, collapse whitespace and wrap at 100 columns.
+static void browser_render(const char *html, int len)
+{
+    char line[128];
+    int col = 0;
+    bool in_tag = false;
+
+    for (int i = 0; i < len; i++)
+    {
+        char c = html[i];
+        if (c == '<')
+        {
+            if (browser_ci_prefix(html + i, "<script"))
+            {
+                int e = browser_find_ci(html, len, "</script", i + 7);
+                i = (e >= 0) ? e + 8 : len;
+                continue;
+            }
+            if (browser_ci_prefix(html + i, "<style"))
+            {
+                int e = browser_find_ci(html, len, "</style", i + 6);
+                i = (e >= 0) ? e + 7 : len;
+                continue;
+            }
+            if (browser_ci_prefix(html + i, "<head"))
+            {
+                int e = browser_find_ci(html, len, "</head", i + 5);
+                i = (e >= 0) ? e + 6 : len;
+                continue;
+            }
+            if (browser_ci_prefix(html + i, "<!--"))
+            {
+                int e = browser_find_ci(html, len, "-->", i + 4);
+                i = (e >= 0) ? e + 2 : len;
+                continue;
+            }
+
+            in_tag = true;
+            if (browser_ci_prefix(html + i, "<br") ||
+                browser_ci_prefix(html + i, "<p") ||
+                browser_ci_prefix(html + i, "<h") ||
+                browser_ci_prefix(html + i, "<li") ||
+                browser_ci_prefix(html + i, "<tr") ||
+                browser_ci_prefix(html + i, "<div"))
+                browser_flush(line, &col);
+            continue;
+        }
+        if (in_tag)
+        {
+            if (c == '>')
+                in_tag = false;
+            continue;
+        }
+        if (c == '\r')
+            continue;
+        if (c == '\n')
+        {
+            browser_flush(line, &col);
+            continue;
+        }
+        if (c == '&')
+        {
+            const char *semi = 0;
+            for (int j = i + 1; j < len && j < i + 10; j++)
+            {
+                if (html[j] == ';')
+                {
+                    semi = html + j;
+                    break;
+                }
+                if (html[j] == ' ' || html[j] == '<')
+                    break;
+            }
+            if (semi)
+            {
+                if (!strncmp(html + i, "&amp;", 5))
+                    c = '&';
+                else if (!strncmp(html + i, "&lt;", 4))
+                    c = '<';
+                else if (!strncmp(html + i, "&gt;", 4))
+                    c = '>';
+                else if (!strncmp(html + i, "&quot;", 6))
+                    c = '"';
+                else if (!strncmp(html + i, "&#39;", 5))
+                    c = '\'';
+                else if (!strncmp(html + i, "&nbsp;", 6))
+                    c = ' ';
+                else
+                    c = ' ';
+                i = (int)(semi - html);
+            }
+        }
+        if (c == '\t')
+            c = ' ';
+        if (c == ' ' && (col == 0 || line[col - 1] == ' '))
+            continue;
+        line[col++] = c;
+        if (col >= 100)
+            browser_flush(line, &col);
+    }
+    browser_flush(line, &col);
+}
+
+static void cmd_net(void)
+{
+    char info[1024];
+    net_autoload();
+    int n = net_info(info, sizeof(info));
+    if (n > 0)
+        printf("%s", info);
+    else
+        printf("net: not available (%d)\n", n);
+}
+
+static void cmd_dhcp(void)
+{
+    int n = net_dhcp();
+    printf("dhcp: %s (%d)\n", n == 0 ? "ok" : "failed", n);
+    // Always dump the interface state so the DMA counters can be inspected
+    // after a failed attempt too.
+    cmd_net();
+}
+
+static void cmd_ping(const char *host)
+{
+    char log[2048];
+    if (!host || !*host)
+    {
+        printf("usage: ping <host|ip>\n");
+        return;
+    }
+    net_autoload();
+    int n = net_ping(host, log, sizeof(log));
+    if (n > 0)
+        printf("%s", log);
+    else
+        printf("ping: failed (%d)\n", n);
+}
+
+static void cmd_browse(const char *url)
+{
+    if (!url || !*url)
+        url = "http://example.com/";
+
+    net_autoload();
+    printf("browse: GET %s\n", url);
+    int n = net_http_get(url, browser_page, sizeof(browser_page) - 1);
+    if (n < 0)
+    {
+        printf("browse: failed (%d)\n", n);
+        return;
+    }
+    browser_page[n] = 0;
+    browser_render(browser_page, n);
+    printf("\n[browse] %d bytes\n", n);
+}
+
+static int ip_aton(const char *s, u32 *out)
+{
+    u32 v = 0;
+    for (int part = 0; part < 4; part++)
+    {
+        u32 n = 0, digits = 0;
+        while (*s >= '0' && *s <= '9')
+        {
+            n = n * 10 + (u32)(*s - '0');
+            s++;
+            digits++;
+        }
+        if (!digits || n > 255)
+            return -1;
+        v = (v << 8) | n;
+        if (part != 3)
+        {
+            if (*s != '.')
+                return -1;
+            s++;
+        }
+    }
+    if (*s)
+        return -1;
+    *out = v;
+    return 0;
+}
+
+static u32 prefix_to_mask(int p)
+{
+    if (p <= 0)
+        return 0;
+    if (p >= 32)
+        return 0xFFFFFFFFU;
+    return 0xFFFFFFFFU << (32 - p);
+}
+
+static void cmd_ifconfig(int argc, char **argv)
+{
+    if (argc < 2)
+    {
+        printf("usage: ifconfig <ip>[/prefix] [gateway] [dns]\n");
+        return;
+    }
+
+    char spec[64];
+    int n = 0;
+    while (argv[1][n] && n < (int)sizeof(spec) - 1)
+    {
+        spec[n] = argv[1][n];
+        n++;
+    }
+    spec[n] = 0;
+
+    int prefix = 24;
+    for (int i = 0; spec[i]; i++)
+    {
+        if (spec[i] == '/')
+        {
+            prefix = 0;
+            for (int j = i + 1; spec[j] >= '0' && spec[j] <= '9'; j++)
+                prefix = prefix * 10 + (spec[j] - '0');
+            spec[i] = 0;
+            break;
+        }
+    }
+
+    u32 ip, gw = 0, dns = 0x08080808U;
+    if (ip_aton(spec, &ip) != 0)
+    {
+        printf("ifconfig: bad ip address\n");
+        return;
+    }
+    if (argc > 2 && ip_aton(argv[2], &gw) != 0)
+        gw = 0;
+    if (argc > 3 && ip_aton(argv[3], &dns) != 0)
+        dns = 0x08080808U;
+
+    int rc = net_config(ip, prefix_to_mask(prefix), gw, dns);
+    printf("ifconfig: %s (%d)\n", rc == 0 ? "ok" : "failed", rc);
+    if (rc == 0)
+        cmd_net();
+}
+
 static void run_cmd(char *line)
 {
     // Strip trailing newline/spaces and detect background '&'
@@ -417,6 +699,31 @@ static void run_cmd(char *line)
             printf("sh: DOOM needs the Wayland compositor\n");
         return;
     }
+    if (strcmp(argv[0], "net") == 0)
+    {
+        cmd_net();
+        return;
+    }
+    if (strcmp(argv[0], "dhcp") == 0)
+    {
+        cmd_dhcp();
+        return;
+    }
+    if (strcmp(argv[0], "ping") == 0)
+    {
+        cmd_ping(argc > 1 ? argv[1] : "");
+        return;
+    }
+    if (strcmp(argv[0], "browse") == 0 || strcmp(argv[0], "http") == 0)
+    {
+        cmd_browse(argc > 1 ? argv[1] : "");
+        return;
+    }
+    if (strcmp(argv[0], "ifconfig") == 0 || strcmp(argv[0], "ipset") == 0)
+    {
+        cmd_ifconfig(argc, argv);
+        return;
+    }
     if (strcmp(argv[0], "reboot") == 0)
     {
         printf("sh: rebooting...\n");
@@ -431,7 +738,7 @@ static void run_cmd(char *line)
     }
     if (strcmp(argv[0], "help") == 0)
     {
-        printf("Built-ins: help, echo, pwd, cd, mkdir, rm, cp, ps, top, mem, doom, reboot, shutdown, exit\n");
+        printf("Built-ins: help, echo, pwd, cd, mkdir, rm, cp, ps, top, mem, doom, net, dhcp, ifconfig, ping, browse, reboot, shutdown, exit\n");
         printf("External: ls, cat <file>, tone | Pipes: cmd1 | cmd2 | Bg: &\n");
         return;
     }

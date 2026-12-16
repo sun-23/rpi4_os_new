@@ -60,7 +60,7 @@ KERN_OBJS := $(patsubst $(KERN_DIR)/%.S,$(BUILD_DIR)/kernel/%.o,$(KERN_ASM)) \
 USR_SRCS := $(wildcard $(USR_DIR)/*.c)
 USR_BINS := $(patsubst $(USR_DIR)/%.c,$(BUILD_DIR)/usr/%,$(USR_SRCS))
 
-USR_PROGS := init sh ls cat fbdemo testmouse testcow testfat testusb testlibc tone compositor wl_term wl_paint
+USR_PROGS := init sh ls cat fbdemo testmouse testcow testfat testusb testlibc tone compositor wl_term wl_paint wl_browser
 USR_ELFS  := $(addprefix $(BUILD_DIR)/usr/,$(addsuffix .elf,$(USR_PROGS)))
 
 # doomgeneric port (Steps 4-7)
@@ -68,7 +68,7 @@ DOOM_DIR  := third_party/doomgeneric/doomgeneric
 DOOM_ELF  := $(BUILD_DIR)/usr/DOOM.ELF
 DOOM_WAD  ?= third_party/doomgeneric/DOOM1.WAD
 DOOM_SRCS := $(wildcard $(DOOM_DIR)/*.c) $(wildcard $(DOOM_DIR)/*.h)
-SD_FILES  := $(USR_ELFS) $(DOOM_ELF)
+SD_FILES  := $(USR_ELFS) $(DOOM_ELF) NET.CFG
 ifneq ($(wildcard $(DOOM_WAD)),)
 SD_FILES  += $(DOOM_WAD)
 endif
@@ -110,7 +110,7 @@ BOOT_FILES += $(START4_ELF) $(FIXUP4_DAT)
 endif
 endif
 
-SD2_ROOT_FILES := $(USR_ELFS) $(DOOM_ELF)
+SD2_ROOT_FILES := $(USR_ELFS) $(DOOM_ELF) NET.CFG
 ifneq ($(wildcard $(DOOM_WAD)),)
 SD2_ROOT_FILES += $(DOOM_WAD)
 endif
@@ -230,7 +230,7 @@ flash: $(SD2_IMG)
 # partition, start4.elf, fixup4.dat and overlays/), then copy everything from
 # build/sd-card/ onto the boot partition, overwriting kernel8.img/config.txt.
 PAYLOAD_DIR := $(BUILD_DIR)/sd-card
-PAYLOAD_FILES := $(BOOT_KERNEL) $(USR_ELFS) $(DOOM_ELF)
+PAYLOAD_FILES := $(BOOT_KERNEL) $(USR_ELFS) $(DOOM_ELF) NET.CFG
 ifneq ($(wildcard $(DOOM_WAD)),)
 PAYLOAD_FILES += $(DOOM_WAD)
 endif
@@ -240,7 +240,7 @@ payload: $(PAYLOAD_FILES) config-pi-os.txt
 	@mkdir -p $(PAYLOAD_DIR)
 	@cp $(BOOT_KERNEL) $(PAYLOAD_DIR)/kernel8.img
 	@cp config-pi-os.txt $(PAYLOAD_DIR)/config.txt
-	@for f in $(USR_ELFS) $(DOOM_ELF) $(DOOM_WAD); do \
+	@for f in $(USR_ELFS) $(DOOM_ELF) $(DOOM_WAD) NET.CFG; do \
 		[ -f "$$f" ] || continue; \
 		n=$$(basename "$$f"); \
 		b=$${n%%.*}; e=$${n##*.}; \
@@ -257,7 +257,7 @@ payload: $(PAYLOAD_FILES) config-pi-os.txt
 # hand-built SD image are required.
 EMBED_BUILD := $(BUILD_DIR)/embed
 EMBED_PAYLOAD_MB ?= 36
-EMBED_FILES := $(USR_ELFS) $(DOOM_ELF)
+EMBED_FILES := $(USR_ELFS) $(DOOM_ELF) NET.CFG
 ifneq ($(wildcard $(DOOM_WAD)),)
 EMBED_FILES += $(DOOM_WAD)
 endif

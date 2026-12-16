@@ -54,6 +54,12 @@ typedef unsigned long usize;
 #define SYS_fb_flip 413
 #define SYS_shutdown 414
 #define SYS_reboot 415
+#define SYS_net_info 416
+#define SYS_net_dhcp 417
+#define SYS_net_ping 418
+#define SYS_net_http 419
+#define SYS_net_config 420
+#define SYS_net_configured 421
 
 #define SEEK_SET 0
 #define SEEK_CUR 1
@@ -112,6 +118,14 @@ int fb_flip(void);
 void yield(void);
 void system_shutdown(void) __attribute__((noreturn));
 void system_reboot(void) __attribute__((noreturn));
+
+int net_info(char *out, int cap);
+int net_dhcp(void);
+int net_config(u32 ip, u32 mask, u32 gw, u32 dns);
+int net_configured(void);
+int net_autoload(void);
+int net_ping(const char *host, char *out, int cap);
+int net_http_get(const char *url, char *out, int cap);
 i64 lseek(int fd, i64 offset, int whence);
 
 i64 read(int fd, void *buf, usize len);

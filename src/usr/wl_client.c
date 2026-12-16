@@ -44,6 +44,44 @@ bool wl_create_surface(WlSurface *s, u32 id, int w, int h, const char *title)
     return true;
 }
 
+bool wl_create_surface_max(WlSurface *s, u32 id, int w, int h,
+                           int max_w, int max_h, const char *title)
+{
+    u64 bytes = (u64)max_w * (u64)max_h * 4ULL;
+    int shm_id = shm_create(bytes);
+    if (shm_id < 0)
+    {
+        printf("wl_client: shm_create(%llu) failed\n", bytes);
+        return false;
+    }
+
+    s->id = id;
+    s->shm_id = shm_id;
+    s->w = w;
+    s->h = h;
+    s->pixels = (u32 *)(WL_CLIENT_SHM_BASE + (u64)shm_id * WL_SHM_STRIDE);
+
+    WlMsg req;
+    req.opcode = WL_REQ_CREATE_SURFACE;
+    req.surface_id = id;
+    req.a = w;
+    req.b = h;
+    req.c = shm_id;
+    req.d = 1; // resizable: the shm is large enough for the compositor's max
+    int i = 0;
+    for (; i < 23 && title && title[i]; i++)
+        req.title[i] = title[i];
+    req.title[i] = '\0';
+    write(WL_FD_OUT, &req, sizeof(req));
+    return true;
+}
+
+void wl_set_surface_size(WlSurface *s, int w, int h)
+{
+    s->w = w;
+    s->h = h;
+}
+
 void wl_commit(const WlSurface *s, int x, int y, int w, int h)
 {
     WlMsg req;

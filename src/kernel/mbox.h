@@ -19,10 +19,12 @@
 #define TAG_SET_PIXEL_ORDER 0x00048006
 #define TAG_SET_VIRT_OFFSET 0x00048009
 #define TAG_GET_CLOCK_RATE 0x00030002
+#define TAG_GET_BOARD_MAC 0x00010003
 #define TAG_LAST 0x00000000
 
 bool mbox_call(u32 *buf, u8 channel);
 u32 mbox_get_clock_rate(u32 clock_id);
+bool mbox_get_mac(u8 mac[6]);
 
 #define TAG_NOTIFY_XHCI_RESET 0x00030058U
 bool mbox_notify_xhci_reset(u32 bdf_addr);

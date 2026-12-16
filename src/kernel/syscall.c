@@ -14,6 +14,7 @@
 #include "string.h"
 #include "pwm_audio.h"
 #include "fat32.h"
+#include "net.h"
 #include "power.h"
 
 #define USER_MMAP_BASE 0x40000000ULL
@@ -745,6 +746,87 @@ static i64 sys_fb_flip(Trapframe *tf)
     return fb_flip() ? 0 : -1;
 }
 
+static i64 sys_net_info(Trapframe *tf)
+{
+    Proc *p = myproc();
+    char tmp[1024];
+    int cap = (int)tf->regs[1];
+    if (cap <= 1)
+        return -1;
+    if (cap > (int)sizeof(tmp))
+        cap = (int)sizeof(tmp);
+    int n = net_info(tmp, cap);
+    if (n < 0)
+        return n;
+    if (copyout_bytes(p->pagetable, tf->regs[0], tmp, (usize)n + 1) < 0)
+        return -1;
+    return n;
+}
+
+static i64 sys_net_dhcp(Trapframe *tf)
+{
+    (void)tf;
+    return net_dhcp();
+}
+
+static i64 sys_net_config(Trapframe *tf)
+{
+    return net_config((u32)tf->regs[0], (u32)tf->regs[1],
+                      (u32)tf->regs[2], (u32)tf->regs[3]);
+}
+
+static i64 sys_net_configured(Trapframe *tf)
+{
+    (void)tf;
+    return net_configured();
+}
+
+static i64 sys_net_ping(Trapframe *tf)
+{
+    Proc *p = myproc();
+    char host[128];
+    static char tmp[2048];
+
+    if (copyin_str(p->pagetable, host, tf->regs[0], sizeof(host)) < 0)
+        return -1;
+    int cap = (int)tf->regs[2];
+    if (cap <= 1)
+        return -1;
+    if (cap > (int)sizeof(tmp))
+        cap = (int)sizeof(tmp);
+    int n = net_ping(host, tmp, cap);
+    if (n < 0)
+        return n;
+    if (copyout_bytes(p->pagetable, tf->regs[1], tmp, (usize)n + 1) < 0)
+        return -1;
+    return n;
+}
+
+static i64 sys_net_http(Trapframe *tf)
+{
+    Proc *p = myproc();
+    char url[256];
+    static char http_buf[65536];
+
+    if (copyin_str(p->pagetable, url, tf->regs[0], sizeof(url)) < 0)
+        return -1;
+
+    int cap = (int)tf->regs[2];
+    if (cap <= 1)
+        return -1;
+    if (cap > (int)sizeof(http_buf))
+        cap = (int)sizeof(http_buf);
+
+    int n = net_http_get(url, http_buf, cap);
+    if (n < 0)
+        return n;
+    if (n + 1 > cap)
+        n = cap - 1;
+    if (copyout_bytes(p->pagetable, tf->regs[1], http_buf, (usize)n + 1) < 0)
+        return -1;
+    return n;
+}
+
 void handle_sync_c(Trapframe *tf)
 {
     u64 esr = arch_get_esr();
@@ -869,6 +951,24 @@ void handle_sync_c(Trapframe *tf)
             break;
         case SYS_fb_flip:
             ret = sys_fb_flip(tf);
+            break;
+        case SYS_net_info:
+            ret = sys_net_info(tf);
+            break;
+        case SYS_net_dhcp:
+            ret = sys_net_dhcp(tf);
+            break;
+        case SYS_net_config:
+            ret = sys_net_config(tf);
+            break;
+        case SYS_net_configured:
+            ret = sys_net_configured(tf);
+            break;
+        case SYS_net_ping:
+            ret = sys_net_ping(tf);
+            break;
+        case SYS_net_http:
+            ret = sys_net_http(tf);
             break;
         case SYS_yield:
             yield();
