@@ -607,6 +607,12 @@ static void draw_top_panel(u64 uptime_ms)
     back_rect(728, 4, 92, 26, COL_BTN_BG);
     back_text(742, 7, "Web", COL_TEXT_LIGHT);
 
+    // File explorer and notes
+    back_rect(828, 4, 92, 26, COL_BTN_BG);
+    back_text(842, 7, "Files", COL_TEXT_LIGHT);
+    back_rect(928, 4, 92, 26, COL_BTN_BG);
+    back_text(942, 7, "Notes", COL_TEXT_LIGHT);
+
     // Save BMP button on right
     int bx = (int)fb.width - 162;
     back_rect(bx, 4, 156, 26, COL_BTN_BG);
@@ -1200,6 +1206,16 @@ void _start(void)
                     else if (mx >= 728 && mx < 820)
                     {
                         if (wl_launch_app("wl_browser.elf", "Web Browser") >= 0)
+                            need_repaint = true;
+                    }
+                    else if (mx >= 828 && mx < 920)
+                    {
+                        if (wl_launch_app("wl_explorer.elf", "Files") >= 0)
+                            need_repaint = true;
+                    }
+                    else if (mx >= 928 && mx < 1020)
+                    {
+                        if (wl_launch_app("wl_notes.elf", "Notes") >= 0)
                             need_repaint = true;
                     }
                     else if (mx >= (int)fb.width - 162 && mx < (int)fb.width - 6)

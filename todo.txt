@@ -4,6 +4,8 @@ ok reboot, shutdown: see docs/shutdown_reboot.md
 ok ethernet/OSI model/browser: see docs/network.md
 ok wl_term resize/scrollbar: see docs/terminal.md
 ok wl_browser HTTP/HTML text app: see docs/browser.md
+ok wl_explorer + wl_notes: see docs/apps.md
+ok fix :cat ignored the shell cwd for relative paths (it forced "/NAME")
 note: YouTube needs HTTPS+TLS+JS+media/DRM; use Pi OS/Chromium for that
 
 next todo

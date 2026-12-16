@@ -20,26 +20,12 @@ void _start(int argc, char **argv)
     }
     for (int i = 1; i < argc; i++)
     {
-        char path[32];
-        if (argv[i][0] == '/')
-        {
-            strcpy(path, argv[i]);
-        }
-        else
-        {
-            path[0] = '/';
-            int k = 0;
-            for (; argv[i][k] && k < 28; k++)
-            {
-                char c = argv[i][k];
-                path[k + 1] = (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
-            }
-            path[k + 1] = '\0';
-        }
-        int fd = open(path, O_RDONLY);
+        // Let the kernel resolve the path: absolute stays absolute, a
+        // relative name is looked up in the shell's current directory.
+        int fd = open(argv[i], O_RDONLY);
         if (fd < 0)
         {
-            printf("cat: cannot open %s\n", path);
+            printf("cat: cannot open %s\n", argv[i]);
             exit(1);
         }
         cat_fd(fd);
