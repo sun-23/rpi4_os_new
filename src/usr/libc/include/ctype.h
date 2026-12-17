@@ -1,5 +1,5 @@
 #pragma once
-#include "ulib.h"
+#include <sys/types.h>
 
 int isalpha(int c);
 int isdigit(int c);

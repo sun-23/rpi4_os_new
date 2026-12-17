@@ -142,6 +142,6 @@ must be tested on real hardware.
 | `src/kernel/power.h` | Kernel prototypes (`noreturn`) |
 | `src/kernel/syscall.h` | `SYS_shutdown` (414), `SYS_reboot` (415) |
 | `src/kernel/syscall.c` | Syscall dispatch to `power_off()`/`reboot()` |
-| `src/usr/ulib.h` / `ulib.c` | `system_shutdown()`, `system_reboot()` |
+| `src/usr/os_lib.h` / `os_lib.c` | `system_shutdown()`, `system_reboot()` |
 | `src/usr/sh.c` | `shutdown`, `poweroff`, `reboot` built-ins |
 | `src/usr/compositor.c` | Panel buttons and click handling |

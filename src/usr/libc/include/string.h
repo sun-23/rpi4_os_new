@@ -1,5 +1,9 @@
 #pragma once
-#include "ulib.h"
+#include <sys/types.h>
+
+usize strlen(const char *s);
+int strcmp(const char *s1, const char *s2);
+char *strcpy(char *dst, const char *src);
 
 void *memcpy(void *dst, const void *src, usize n);
 void *memmove(void *dst, const void *src, usize n);

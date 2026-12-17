@@ -4,7 +4,7 @@
 #   make doom
 #
 # The parent makefile passes CC/AS and OUTPUT. Compiling the shared user
-# runtime here (ulib.c/libc.c/wl_client.c) keeps the Doom image on the same
+# runtime here (os_lib.c/libc.c/wl_client.c) keeps the Doom image on the same
 # no-FP policy as the rest of the port.
 
 ROOT    := $(abspath ../../..)
@@ -42,7 +42,7 @@ SRC_DOOM = \
     w_checksum.c w_file.c w_main.c w_wad.c z_zone.c w_file_stdc.c i_input.c \
     i_video.c doomgeneric.c doomgeneric_rpi4.c i_rpi4sound.c
 
-SRC_RUNTIME = $(LIBC)/libc.c $(USR)/ulib.c $(USR)/wl_client.c
+SRC_RUNTIME = $(LIBC)/libc.c $(USR)/os_lib.c $(USR)/wl_client.c
 
 OBJS_DOOM    := $(addprefix $(OBJDIR)/,$(SRC_DOOM:.c=.o))
 OBJS_RUNTIME := $(addprefix $(OBJDIR)/libc/,$(notdir $(SRC_RUNTIME:.c=.o)))
@@ -68,7 +68,7 @@ $(OBJDIR)/libc/libc.o: $(LIBC)/libc.c
 	@mkdir -p $(dir $@)
 	$(VB)$(CC) $(CFLAGS) -c $< -o $@
 
-$(OBJDIR)/libc/ulib.o: $(USR)/ulib.c
+$(OBJDIR)/libc/os_lib.o: $(USR)/os_lib.c
 	@mkdir -p $(dir $@)
 	$(VB)$(CC) $(CFLAGS) -c $< -o $@
 

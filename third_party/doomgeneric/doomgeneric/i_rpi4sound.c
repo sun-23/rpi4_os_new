@@ -19,7 +19,7 @@
 #include "deh_str.h"
 #include "doomgeneric.h"
 
-#include "ulib.h"
+#include "os_lib.h"
 
 #define NUM_CHANNELS 16
 #define AUDIO_RATE 48000U

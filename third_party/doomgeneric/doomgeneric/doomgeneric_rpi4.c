@@ -16,7 +16,7 @@
 #include "doomgeneric.h"
 #include "doomkeys.h"
 
-#include "ulib.h"
+#include "os_lib.h"
 #include "wl_client.h"
 
 #define DOOM_W DOOMGENERIC_RESX

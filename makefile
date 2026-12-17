@@ -160,16 +160,17 @@ $(BOOT_KERNEL): $(TARGET_IMG)
 # 	@mkdir -p $(dir $@)
 # 	$(CC) $(USR_CFLAGS) $(USR_LDFLAGS) $< -o $@
 
-USR_HDRS := $(wildcard $(USR_DIR)/*.h) $(wildcard $(USR_DIR)/libc/include/*.h)
-$(BUILD_DIR)/usr/%.elf: $(USR_DIR)/%.c $(USR_DIR)/ulib.c $(USR_DIR)/libc/libc.c $(USR_DIR)/wl_client.c $(USR_DIR)/user.ld $(USR_HDRS)
+USR_HDRS := $(wildcard $(USR_DIR)/*.h) $(wildcard $(USR_DIR)/libc/include/*.h) $(wildcard $(USR_DIR)/libc/include/sys/*.h)
+$(BUILD_DIR)/usr/%.elf: $(USR_DIR)/%.c $(USR_DIR)/os_lib.c $(USR_DIR)/libc/libc.c $(USR_DIR)/wl_client.c $(USR_DIR)/user.ld $(USR_HDRS)
 	@mkdir -p $(dir $@)
-	$(CC) $(USR_CFLAGS) $(USR_LDFLAGS) $< $(USR_DIR)/ulib.c $(USR_DIR)/libc/libc.c $(USR_DIR)/wl_client.c -o $@
+	$(CC) $(USR_CFLAGS) $(USR_LDFLAGS) $< $(USR_DIR)/os_lib.c $(USR_DIR)/libc/libc.c $(USR_DIR)/wl_client.c -o $@
 
 # Build the doomgeneric user ELF with the no-FP policy from Step 4.
 doom: $(DOOM_ELF)
 
-$(DOOM_ELF): $(DOOM_SRCS) $(DOOM_DIR)/Makefile.rpi4 $(USR_DIR)/ulib.c $(USR_DIR)/ulib.h $(USR_DIR)/libc/libc.c \
-             $(wildcard $(USR_DIR)/libc/include/*.h) $(USR_DIR)/wl_client.c \
+$(DOOM_ELF): $(DOOM_SRCS) $(DOOM_DIR)/Makefile.rpi4 $(USR_DIR)/os_lib.c $(USR_DIR)/os_lib.h $(USR_DIR)/os_syscalls.h \
+             $(USR_DIR)/libc/libc.c \
+             $(wildcard $(USR_DIR)/libc/include/*.h) $(wildcard $(USR_DIR)/libc/include/sys/*.h) $(USR_DIR)/wl_client.c \
              $(USR_DIR)/wl_client.h $(USR_DIR)/wl_proto.h $(USR_DIR)/user.ld
 	@mkdir -p $(dir $@)
 	$(MAKE) -C $(DOOM_DIR) -f Makefile.rpi4 all CC="$(CC)" OUTPUT=$(abspath $@)

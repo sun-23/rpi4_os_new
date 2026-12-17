@@ -1,4 +1,4 @@
-#include "ulib.h"
+#include "os_lib.h"
 #include "wl_proto.h"
 #include <unistd.h>
 #include <stdlib.h>
@@ -756,7 +756,7 @@ static void run_cmd(char *line)
     if (strcmp(argv[0], "pwd") == 0)
     {
         char cwd[64];
-        if (getcwd(cwd, sizeof(cwd)) >= 0)
+        if (getcwd(cwd, sizeof(cwd)) != NULL)
             printf("%s\n", cwd);
         else
             printf("pwd: failed\n");
@@ -876,7 +876,7 @@ static void run_cmd(char *line)
         }
         else
         {
-            if (getcwd(cwd, sizeof(cwd)) >= 0)
+            if (getcwd(cwd, sizeof(cwd)) != NULL)
             {
                 join_cmd_path(cwd, name, path);
                 exec(path, (const char *const *)argv);

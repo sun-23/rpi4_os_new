@@ -1,5 +1,5 @@
 // src/usr/cat.c
-#include "ulib.h"
+#include "os_lib.h"
 
 static void cat_fd(int fd)
 {

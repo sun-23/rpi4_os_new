@@ -1,5 +1,5 @@
 // /dev/audio smoke test: 440 Hz square wave for two seconds.
-#include "ulib.h"
+#include "os_lib.h"
 #include <unistd.h>
 
 #define RATE 48000

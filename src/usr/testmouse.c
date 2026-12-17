@@ -1,4 +1,4 @@
-#include "ulib.h"
+#include "os_lib.h"
 
 static void fill_rect(u8 *fb, const FbInfo *info, int x0, int y0, int w, int h, u32 argb)
 {

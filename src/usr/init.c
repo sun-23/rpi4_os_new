@@ -1,6 +1,6 @@
 /*บูตเข้า Wayland Compositor อัตโนมัติ พร้อมเปิด shell บน serial console
 อย่างถาวร (ทำงานคู่ขนานกับ GUI) ถ้าออก shell จะถูกเปิดใหม่ให้อัตโนมัติ*/
-#include "ulib.h"
+#include "os_lib.h"
 
 static void serial_shell_loop(void)
 {

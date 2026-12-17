@@ -5,11 +5,11 @@ ok ethernet/OSI model/browser: see docs/network.md
 ok wl_term resize/scrollbar: see docs/terminal.md
 ok wl_browser HTTP/HTML text app: see docs/browser.md
 ok wl_explorer + wl_notes: see docs/apps.md
+ok combine ulib/libc into one libc + os_lib: see docs/libc.md
 ok fix :cat ignored the shell cwd for relative paths (it forced "/NAME")
 note: YouTube needs HTTPS+TLS+JS+media/DRM; use Pi OS/Chromium for that
 
 next todo
-    simple text editor:
     music player: application music player, /dev/sb sound buffer isolated per application, control via keyboard and button (Sound playback, Continuous visual effects on the screen, Use of a USB keyboard to: Pause/resume the music, Adjust the volume up/down, Quit the program.) support nonblocking IO via the O_NONBLOCK   
     video player: https://f.osdev.org/viewtopic.php?t=44281, ffmpeg? or someting else?
     .nes emulator:

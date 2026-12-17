@@ -223,7 +223,7 @@ links.
 | `src/kernel/net.c` / `net.h` | ARP/IPv4/ICMP/UDP/DHCP/DNS/TCP/HTTP |
 | `src/kernel/mbox.c` | `mbox_get_mac()` firmware MAC request |
 | `src/kernel/syscall.c` | `SYS_net_info` (416), `SYS_net_dhcp` (417), `SYS_net_ping` (418), `SYS_net_http` (419), `SYS_net_config` (420), `SYS_net_configured` (421) |
-| `src/usr/ulib.c` / `ulib.h` | `net_info()`, `net_dhcp()`, `net_config()`, `net_autoload()`, `net_ping()`, `net_http_get()` |
+| `src/usr/os_lib.c` / `os_lib.h` | `net_info()`, `net_dhcp()`, `net_config()`, `net_autoload()`, `net_ping()`, `net_http_get()` |
 | `src/usr/sh.c` | `net`, `dhcp`, `ifconfig`, `ping`, `browse` built-ins and terminal HTML renderer |
 | `src/usr/wl_browser.c` | windowed static-HTML browser (address bar, text layout, scrollbar) |
 | `src/usr/compositor.c` | **Web** panel button |

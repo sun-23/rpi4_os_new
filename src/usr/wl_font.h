@@ -1,6 +1,6 @@
 // wayland Shared 3× Scaled 5×7 Bitmap Font
 #pragma once
-#include "ulib.h"
+#include "os_lib.h"
 
 #define WL_FONT_SCALE 3
 #define WL_GLYPH_W (5 * WL_FONT_SCALE) // 15 px

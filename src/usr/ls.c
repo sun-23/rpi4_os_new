@@ -1,5 +1,5 @@
 // src/usr/ls.c
-#include "ulib.h"
+#include "os_lib.h"
 
 void _start(void)
 {

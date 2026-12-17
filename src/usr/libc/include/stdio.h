@@ -1,6 +1,12 @@
 #pragma once
-#include "ulib.h"
+#include <sys/types.h>
 #include <stdarg.h>
+
+#ifndef SEEK_SET
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
+#endif
 
 typedef struct _FILE FILE;
 
@@ -27,6 +33,7 @@ int remove(const char *path);
 int rename(const char *oldpath, const char *newpath);
 void perror(const char *s);
 
+int printf(const char *fmt, ...);
 int vfprintf(FILE *f, const char *fmt, va_list ap);
 int fprintf(FILE *f, const char *fmt, ...);
 int vsnprintf(char *buf, usize size, const char *fmt, va_list ap);

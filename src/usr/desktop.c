@@ -1,5 +1,5 @@
 // src/usr/desktop.c
-#include "ulib.h"
+#include "os_lib.h"
 
 #define FONT_SCALE 3
 #define GLYPH_W (5 * FONT_SCALE) // 15 px

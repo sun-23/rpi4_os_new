@@ -1,6 +1,6 @@
 // Wayland Wire Protocol
 #pragma once
-#include "ulib.h"
+#include "os_lib.h"
 
 #define WL_CLIENT_SHM_BASE 0x50000000ULL
 #define WL_SHM_STRIDE 0x00400000ULL

@@ -1,4 +1,4 @@
-#include "ulib.h"
+#include "os_lib.h"
 
 static inline void put_pixel(u8 *fb, u32 pitch, u32 x, u32 y, u32 argb)
 {

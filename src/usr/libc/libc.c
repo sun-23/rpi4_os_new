@@ -1,19 +1,18 @@
-// Minimal freestanding C library for the Doom port.
+// Freestanding standard C/POSIX library for xv6-rpi4 user programs.
 //
-// This file intentionally does NOT redefine anything already provided by
-// src/usr/ulib.c: syscall wrappers, sbrk/malloc/free/calloc/realloc,
-// strlen/strcmp/strcpy, printf, exit, and the kernel memory helpers.
-//
-// It adds the hosted-C subset that doomgeneric expects: FILE/stdio, the
-// printf/scanf family, string helpers, ctype, stdlib helpers, errno, and
-// small filesystem/time stubs.
+// This is the single libc: syscall wrappers, malloc, string primitives,
+// printf/scanf, FILE/stdio, ctype, errno and filesystem/time stubs.
+// Non-standard services (framebuffer, shm, net, sysinfo, getdents, exec,
+// shutdown/reboot, yield) live in src/usr/os_lib.c.
 
-#include "ulib.h"
+#include <sys/types.h>
+#include "os_syscalls.h"
 #include "stdio.h"
 #include "stdlib.h"
 #include "string.h"
 #include "ctype.h"
 #include "errno.h"
+#include "fcntl.h"
 #include "unistd.h"
 #include "sys/stat.h"
 #include "time.h"
@@ -1288,19 +1287,36 @@ void __assert_fail(const char *expr, const char *file, unsigned line,
     exit(1);
 }
 
+typedef struct
+{
+    u64 freemem;
+    u64 nproc;
+    u64 uptime;
+} LibcSysInfo;
+
+static int libc_sysinfo(LibcSysInfo *si)
+{
+    return (int)os_syscall3(SYS_sysinfo, (u64)si, 0, 0);
+}
+
+static void libc_yield(void)
+{
+    os_syscall3(SYS_yield, 0, 0, 0);
+}
+
 int usleep(unsigned int usec)
 {
-    SysInfo si;
-    if (sysinfo(&si) < 0)
+    LibcSysInfo si;
+    if (libc_sysinfo(&si) < 0)
         return -1;
     u64 end = si.uptime * 1000ULL + (u64)usec;
     while (1)
     {
-        if (sysinfo(&si) < 0)
+        if (libc_sysinfo(&si) < 0)
             return -1;
         if (si.uptime * 1000ULL >= end)
             break;
-        yield();
+        libc_yield();
     }
     return 0;
 }
@@ -1331,8 +1347,8 @@ int stat(const char *path, struct stat *st)
 
 time_t time(time_t *tloc)
 {
-    SysInfo si;
-    if (sysinfo(&si) < 0)
+    LibcSysInfo si;
+    if (libc_sysinfo(&si) < 0)
         return 0;
     time_t t = (time_t)(si.uptime / 1000ULL);
     if (tloc)
@@ -1393,3 +1409,290 @@ double sqrt(double x)
     return r;
 }
 #endif
+
+// ---------------------------------------------------------------------------
+// Standard syscall wrappers and C library primitives (the single libc).
+// ---------------------------------------------------------------------------
+
+ssize_t read(int fd, void *buf, usize len)
+{
+    return (ssize_t)os_syscall3(SYS_read, (u64)fd, (u64)buf, (u64)len);
+}
+
+ssize_t write(int fd, const void *buf, usize len)
+{
+    return (ssize_t)os_syscall3(SYS_write, (u64)fd, (u64)buf, (u64)len);
+}
+
+int open(const char *path, int flags, ...)
+{
+    return (int)os_syscall3(SYS_openat, (u64)-100, (u64)path, (u64)flags);
+}
+
+int close(int fd)
+{
+    return (int)os_syscall3(SYS_close, (u64)fd, 0, 0);
+}
+
+off_t lseek(int fd, off_t offset, int whence)
+{
+    return (off_t)os_syscall3(SYS_lseek, (u64)fd, (u64)offset, (u64)whence);
+}
+
+int pipe(int fds[2])
+{
+    return (int)os_syscall3(SYS_pipe2, (u64)fds, 0, 0);
+}
+
+int pipe2(int fds[2], int flags)
+{
+    return (int)os_syscall3(SYS_pipe2, (u64)fds, (u64)flags, 0);
+}
+
+int dup2(int oldfd, int newfd)
+{
+    return (int)os_syscall3(SYS_dup3, (u64)oldfd, (u64)newfd, 0);
+}
+
+pid_t fork(void)
+{
+    return (pid_t)os_syscall3(SYS_fork, 0, 0, 0);
+}
+
+int execv(const char *path, const char *const argv[])
+{
+    return (int)os_syscall3(SYS_execve, (u64)path, (u64)argv, 0);
+}
+
+int chdir(const char *path)
+{
+    return (int)os_syscall3(SYS_chdir, (u64)path, 0, 0);
+}
+
+char *getcwd(char *buf, usize size)
+{
+    int r = (int)os_syscall3(SYS_getcwd, (u64)buf, (u64)size, 0);
+    return r < 0 ? NULL : buf;
+}
+
+int unlink(const char *path)
+{
+    return (int)os_syscall3(SYS_unlink, (u64)path, 0, 0);
+}
+
+int mkdir(const char *path, mode_t mode)
+{
+    return (int)os_syscall3(SYS_mkdir, (u64)path, (u64)mode, 0);
+}
+
+pid_t wait(int *status)
+{
+    return (pid_t)os_syscall3(SYS_wait4, (u64)status, 0, 0);
+}
+
+pid_t getpid(void)
+{
+    return (pid_t)os_syscall3(SYS_getpid, 0, 0, 0);
+}
+
+int sched_yield(void)
+{
+    return (int)os_syscall3(SYS_yield, 0, 0, 0);
+}
+
+void exit(int status)
+{
+    os_syscall1(SYS_exit, (u64)status);
+    for (;;)
+    {
+    }
+}
+
+void *sbrk(intptr_t incr)
+{
+    i64 cur = os_syscall1(SYS_brk, 0);
+    if (cur < 0)
+        return (void *)-1;
+    if (incr == 0)
+        return (void *)cur;
+
+    i64 next = os_syscall1(SYS_brk, (u64)(cur + incr));
+    if (next < 0)
+        return (void *)-1;
+    return (void *)cur;
+}
+
+void *mmap(void *addr, usize length, int prot, int flags, int fd, off_t offset)
+{
+    i64 res = os_syscall6(SYS_mmap, (u64)addr, (u64)length, (u64)prot,
+                          (u64)flags, (u64)fd, (u64)offset);
+    return (res < 0) ? (void *)-1 : (void *)res;
+}
+
+usize strlen(const char *s)
+{
+    usize n = 0;
+    while (s[n])
+        n++;
+    return n;
+}
+
+int strcmp(const char *s1, const char *s2)
+{
+    while (*s1 && *s1 == *s2)
+    {
+        s1++;
+        s2++;
+    }
+    return (int)(u8)*s1 - (int)(u8)*s2;
+}
+
+char *strcpy(char *dst, const char *src)
+{
+    char *r = dst;
+    while ((*dst++ = *src++))
+    {
+    }
+    return r;
+}
+
+// ---------------------------------------------------------------------------
+// Minimal heap over sbrk(). Blocks are 16-byte aligned.
+// ---------------------------------------------------------------------------
+
+typedef struct __attribute__((aligned(16))) HeapBlock
+{
+    usize size;
+    struct HeapBlock *next;
+    usize free;
+} HeapBlock;
+
+static HeapBlock *heap_head;
+
+static usize heap_align(usize n)
+{
+    return (n + 15ULL) & ~15ULL;
+}
+
+void *malloc(usize size)
+{
+    if (size == 0)
+        size = 1;
+
+    usize need = heap_align(size);
+
+    for (HeapBlock *b = heap_head; b; b = b->next)
+    {
+        if (!b->free || b->size < need)
+            continue;
+
+        if (b->size >= need + sizeof(HeapBlock) + 16)
+        {
+            HeapBlock *nb = (HeapBlock *)((u8 *)(b + 1) + need);
+            nb->size = b->size - need - sizeof(HeapBlock);
+            nb->next = b->next;
+            nb->free = 1;
+            b->next = nb;
+            b->size = need;
+        }
+
+        b->free = 0;
+        return (void *)(b + 1);
+    }
+
+    usize total = sizeof(HeapBlock) + need;
+    void *base = sbrk((intptr_t)total);
+    if (base == (void *)-1)
+        return NULL;
+
+    HeapBlock *nb = (HeapBlock *)base;
+    nb->size = need;
+    nb->next = NULL;
+    nb->free = 0;
+
+    if (!heap_head)
+    {
+        heap_head = nb;
+    }
+    else
+    {
+        HeapBlock *tail = heap_head;
+        while (tail->next)
+            tail = tail->next;
+        tail->next = nb;
+    }
+
+    return (void *)(nb + 1);
+}
+
+void free(void *ptr)
+{
+    if (!ptr)
+        return;
+
+    HeapBlock *b = ((HeapBlock *)ptr) - 1;
+    b->free = 1;
+
+    for (HeapBlock *p = heap_head; p; p = p->next)
+    {
+        while (p->free && p->next && p->next->free)
+        {
+            p->size += sizeof(HeapBlock) + p->next->size;
+            p->next = p->next->next;
+        }
+    }
+}
+
+void *calloc(usize nmemb, usize size)
+{
+    if (nmemb != 0 && size > (usize)-1 / nmemb)
+        return NULL;
+
+    usize total = nmemb * size;
+    void *p = malloc(total);
+    if (!p)
+        return NULL;
+
+    u8 *bytes = (u8 *)p;
+    for (usize i = 0; i < total; i++)
+        bytes[i] = 0;
+
+    return p;
+}
+
+void *realloc(void *ptr, usize size)
+{
+    if (!ptr)
+        return malloc(size);
+    if (size == 0)
+    {
+        free(ptr);
+        return NULL;
+    }
+
+    HeapBlock *old = ((HeapBlock *)ptr) - 1;
+    if (old->size >= size)
+        return ptr;
+
+    void *n = malloc(size);
+    if (!n)
+        return NULL;
+
+    u8 *dst = (u8 *)n;
+    u8 *src = (u8 *)ptr;
+    usize copy = old->size < size ? old->size : size;
+    for (usize i = 0; i < copy; i++)
+        dst[i] = src[i];
+
+    free(ptr);
+    return n;
+}
+
+int printf(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vfprintf(stdout, fmt, ap);
+    va_end(ap);
+    return n;
+}

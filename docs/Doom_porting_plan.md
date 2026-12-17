@@ -32,11 +32,11 @@ Doomgeneric needs a small POSIX-like C platform. The current OS is close on stor
 
 ## 1. Minimal C library (largest task) (implemented)
 
-Doomgeneric uses a substantial libc subset. At the start of the port the user library only had `sbrk`, a minimal `printf`, and basic string functions (`src/usr/ulib.c`). The tree now provides the full Step 3 subset in `src/usr/libc/`.
+Doomgeneric uses a substantial libc subset. At the start of the port the user library only had `sbrk`, a minimal `printf`, and basic string functions (`src/usr/libc/libc.c`). The tree now provides the full Step 3 subset in `src/usr/libc/`.
 
 Required:
 
-- **Memory:** `malloc`, `calloc`, `realloc`, `free` over `sbrk` (`src/usr/ulib.c:103`), 16-byte aligned. Doom allocates a 6 MB zone by default plus a 1 MB 640×400 screen buffer.
+- **Memory:** `malloc`, `calloc`, `realloc`, `free` over `sbrk` (`src/usr/libc/libc.c`), 16-byte aligned. Doom allocates a 6 MB zone by default plus a 1 MB 640×400 screen buffer.
 - **String/ctype:** `strdup`, `strcasecmp`, `strncasecmp`, `strcpy`, `strncpy`, `strcat`, `strchr`, `strrchr`, `strstr`, `memmove`, `memcmp`, `toupper`, `tolower`, `isalpha`, `isdigit`, `isspace`.
 - **stdlib:** `atoi`, `atof`, `abs`, `getenv` (can return NULL), `exit`, and `qsort` only if a later build needs it.
 - **stdio:** `FILE`, `stdin/stdout/stderr`, `fopen`, `fclose`, `fread`, `fwrite`, `fseek`, `ftell`, `fgetc`, `fgets`, `fprintf`, `vfprintf`, `printf`, `sprintf`, `snprintf`, `vsnprintf`, `puts`, `putchar`, `feof`, `ferror`.
@@ -44,7 +44,7 @@ Required:
 
 Doom uses `fprintf` about 93 times and `fopen` about 20 times. `w_file_stdc.c` loads the WAD through `fopen`/`fseek`/`fread`/`fclose`, so the stdio layer is not optional.
 
-The current user `printf` (`src/usr/ulib.c:165`) writes one byte at a time to fd 1 and does not support `%f`, `%p`, or `FILE`. Doom’s startup logging will be very slow over UART with that path.
+The current user `printf` (`src/usr/libc/libc.c`) writes one byte at a time to fd 1 and does not support `%f`, `%p`, or `FILE`. Doom’s startup logging will be very slow over UART with that path.
 
 ## 2. `lseek` syscall and FAT32 file offsets (implemented)
 
@@ -59,7 +59,7 @@ Add:
 
 - `SYS_lseek` with `SEEK_SET`, `SEEK_CUR`, `SEEK_END`
 - `file_lseek()` handling `FD_FAT32` by updating `f->off`
-- `ulib.c` `lseek()` wrapper
+- `libc.c` `lseek()` wrapper
 
 Without this, the WAD cannot be opened/read reliably. The existing `fat32_read()` already accepts an offset, so this is a small kernel change.
 
@@ -101,7 +101,7 @@ You also need to decide keyboard focus: either Doom opens `/dev/kbd0` directly (
 
 ## 4. User heap and stack (implemented)
 
-- `sbrk` exists and grows user memory. The tree now adds a first-fit `malloc` in `src/usr/ulib.c`.
+- `sbrk` exists and grows user memory. The tree now adds a first-fit `malloc` in `src/usr/libc/libc.c`.
 - `USER_STACK_SIZE` was originally `4 * PGSIZE` = **16 KB** in `src/kernel/elf.c`. It is now `32 * PGSIZE` = **128 KB**.
 - Confirm the heap can grow to at least 8–20 MB. Doom’s zone defaults to 6 MB; `-mb 16` is useful for larger WADs. The user address space below `USER_STACK_TOP` (`0x80000000`) has room.
 - `kalloc()` zeroes pages, so `sbrk`/BSS zeroing is already correct.
