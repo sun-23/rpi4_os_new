@@ -5,6 +5,8 @@
 #include "printf.h"
 #include "spinlock.h"
 #include "string.h"
+#include "walltime.h"
+#include "rng.h"
 
 // A deliberately small, polled IPv4 stack: ARP, ICMP, UDP (DHCP + DNS),
 // TCP client and HTTP/1.0. No TLS, no fragmentation, no retransmission
@@ -88,11 +90,14 @@ typedef struct __attribute__((packed))
 #define TCP_PSH 0x08
 #define TCP_ACK 0x10
 
-#define ARP_CACHE_SIZE 8
+#define ARP_CACHE_SIZE 32
 #define ARP_TIMEOUT_MS 60000
 
-#define TCP_RX_SIZE 65536
-#define TCP_MSS 1400
+#define NET_MAX_SOCKETS 8
+#define SOCK_RX_SIZE    32768
+#define SOCK_TX_SIZE    16384
+#define TCP_MSS         1400
+#define SOCK_OOO_SLOTS  4
 
 static u64 net_clk;
 static u8 own_mac[6];
@@ -405,17 +410,49 @@ static int arp_resolve(u32 ip, u8 mac[6])
     if (arp_lookup(ip, mac) == 0)
         return 0;
 
-    arp_send(ip, NULL, 1, NULL, ip);
+    // Never recurse into net_poll() while a received frame is being parsed:
+    // net_poll() uses shared rx_frame/poll_depth state. The request is on the
+    // wire; callers (TCP retransmit/ACK pending) retry once the reply is in.
+    if (poll_depth)
+    {
+        static u32 last_ip;
+        static u64 last_ts;
+        u64 now = now_ms();
+        if (last_ip != ip || now - last_ts >= 250)
+        {
+            arp_send(ip, NULL, 1, NULL, ip);
+            last_ip = ip;
+            last_ts = now;
+        }
+        return -1;
+    }
 
-    u64 end = now_ms() + 1000;
+    arp_send(ip, NULL, 1, NULL, ip);
+    u64 start = now_ms();
+    u64 last_req = start;
+    u64 end = start + 1000;
     while (now_ms() < end)
     {
         net_poll();
         if (arp_lookup(ip, mac) == 0)
             return 0;
-        net_delay_ms(10);
+        if (now_ms() - last_req >= 250)
+        {
+            arp_send(ip, NULL, 1, NULL, ip);
+            last_req = now_ms();
+        }
+        net_delay_ms(2);
     }
     return -1;
+}
+
+static bool ip_is_onlink(u32 ip)
+{
+    if (!have_ip || !own_mask || !ip)
+        return false;
+    if (ip == 0xFFFFFFFFU || (ip >> 28) == 0xE)
+        return false;
+    return (ip & own_mask) == (own_ip & own_mask);
 }
 
 static void arp_input(const u8 *frame, u32 len)
@@ -427,15 +464,22 @@ static void arp_input(const u8 *frame, u32 len)
         a->hlen != 6 || a->plen != 4)
         return;
 
+    u16 op = NTOHS(a->op);
+    if (op != 1 && op != 2)
+        return;
+
     u32 spa, tpa;
     memcpy(&spa, a->spa, 4);
     memcpy(&tpa, a->tpa, 4);
     spa = NTOHL(spa);
     tpa = NTOHL(tpa);
 
-    arp_cache_add(spa, a->sha);
+    // Only learn on-link sender addresses. Accepting arbitrary ARP
+    // senders lets spoofed/gratuitous frames poison the small cache.
+    if (ip_is_onlink(spa) && spa != own_ip)
+        arp_cache_add(spa, a->sha);
 
-    if (NTOHS(a->op) == 1 && have_ip && tpa == own_ip)
+    if (op == 1 && have_ip && tpa == own_ip && ip_is_onlink(spa))
         arp_send(spa, a->sha, 2, a->sha, spa);
 }
 
@@ -531,7 +575,7 @@ static void icmp_input(u32 src, const u8 *p, u32 len)
     ip_send(src, NET_IP_PROTO_ICMP, icmp_buf, len);
 }
 
-static void udp_send(u32 dst, u16 sport, u16 dport, const void *payload, u32 len)
+static bool udp_send(u32 dst, u16 sport, u16 dport, const void *payload, u32 len)
 {
     udp_hdr *u = (udp_hdr *)udp_buf;
     u->sport = HTONS(sport);
@@ -557,7 +601,7 @@ static void udp_send(u32 dst, u16 sport, u16 dport, const void *payload, u32 len
     u16 c = finish_sum(sum);
     u->csum = HTONS(c ? c : 0xFFFF);
 
-    ip_send(dst, NET_IP_PROTO_UDP, udp_buf, 8 + len);
+    return ip_send(dst, NET_IP_PROTO_UDP, udp_buf, 8 + len);
 }
 
 // ---------------------------------------------------------------- DHCP
@@ -781,8 +825,10 @@ int net_configured(void)
 
 static u16 dns_id;
 static u16 dns_counter;
+static bool dns_seeded;
 static u16 dns_sport = 53000;
 static bool dns_got;
+static bool dns_error;
 static u32 dns_result;
 
 static u32 dns_skip_name(const u8 *p, u32 len, u32 off)
@@ -799,6 +845,10 @@ static u32 dns_skip_name(const u8 *p, u32 len, u32 off)
     return len;
 }
 
+// A response is matched by transaction ID and source/destination port (the
+// IPv4 destination was already checked in ip_input()). Do not require the
+// source IP to equal own_dns: routers with transparent DNS redirection reply
+// from their own address.
 static void dns_input(const u8 *p, u32 len)
 {
     if (len < 12)
@@ -808,6 +858,16 @@ static void dns_input(const u8 *p, u32 len)
         return;
     u16 flags = ((u16)p[2] << 8) | p[3];
     if (!(flags & 0x8000))
+        return;
+    if (flags & 0x0200) // truncated: ignore and let the query retry
+        return;
+    u16 rcode = flags & 0x000F;
+    if (rcode == 3) // NXDOMAIN is a definitive answer
+    {
+        dns_error = true;
+        return;
+    }
+    if (rcode != 0) // SERVFAIL/REFUSED/FORMERR: keep retrying
         return;
 
     u16 qd = ((u16)p[4] << 8) | p[5];
@@ -852,7 +912,24 @@ static int dns_resolve(const char *host, u32 *out)
         own_dns = 0x08080808U;
 
     u32 off = 12;
-    dns_id = ++dns_counter;
+    if (!dns_seeded)
+    {
+        u16 seed = 0;
+        if (rng_bytes(&seed, sizeof(seed)) == 0)
+            dns_counter = seed;
+        dns_seeded = true;
+    }
+    dns_counter++;
+    if (!dns_counter)
+        dns_counter++;
+    dns_id = dns_counter;
+    u16 rp = 0;
+    if (rng_bytes(&rp, sizeof(rp)) != 0)
+        rp = (u16)now_ms();
+    // Stay outside the TCP/UDP ephemeral range (41000..60000) so a DNS
+    // response can never be claimed by an application UDP socket instead
+    // of dns_input().
+    dns_sport = (u16)(30000U + (rp % 10000U));
     memset(dns_buf, 0, sizeof(dns_buf));
     u16 idn = HTONS(dns_id);
     memcpy(dns_buf + 0, &idn, 2);
@@ -881,8 +958,29 @@ static int dns_resolve(const char *host, u32 *out)
     dns_buf[off++] = 0;
     dns_buf[off++] = 1; // IN
 
+    // Query the configured resolver plus gateway/public fallbacks in
+    // parallel. A single flaky resolver (or a network that filters 8.8.8.8)
+    // then does not turn into a DNS failure on the first try.
+    u32 servers[4];
+    int nservers = 0;
+    u32 candidates[4] = { own_dns, own_gw, 0x01010101U, 0x08080808U };
+    for (int i = 0; i < 4; i++)
+    {
+        u32 srv = candidates[i];
+        if (!srv)
+            continue;
+        bool dup = false;
+        for (int j = 0; j < nservers; j++)
+            if (servers[j] == srv)
+                dup = true;
+        if (!dup)
+            servers[nservers++] = srv;
+    }
+
     dns_got = false;
-    udp_send(own_dns, dns_sport, 53, dns_buf, off);
+    dns_error = false;
+    for (int i = 0; i < nservers; i++)
+        udp_send(servers[i], dns_sport, 53, dns_buf, off);
 
     u64 last = now_ms();
     u64 end = last + 3000;
@@ -894,9 +992,12 @@ static int dns_resolve(const char *host, u32 *out)
             *out = dns_result;
             return 0;
         }
+        if (dns_error)
+            return -1;
         if (now_ms() - last > 1000)
         {
-            udp_send(own_dns, dns_sport, 53, dns_buf, off);
+            for (int i = 0; i < nservers; i++)
+                udp_send(servers[i], dns_sport, 53, dns_buf, off);
             last = now_ms();
         }
         net_delay_ms(10);
@@ -904,51 +1005,120 @@ static int dns_resolve(const char *host, u32 *out)
     return -1;
 }
 
-// ---------------------------------------------------------------- TCP
+// ---------------------------------------------------------------- Sockets (TCP + UDP)
 
 enum
 {
     TCP_CLOSED = 0,
     TCP_SYN_SENT,
     TCP_ESTAB,
+    TCP_FIN_WAIT_1,
+    TCP_FIN_WAIT_2,
     TCP_CLOSE_WAIT,
+    TCP_LAST_ACK,
 };
 
-static int tcp_state;
-static u32 tcp_sip;
-static u32 tcp_dip;
-static u16 tcp_sport;
-static u16 tcp_dport;
-static u32 tcp_snd_nxt;
-static u32 tcp_rcv_nxt;
-static u8 tcp_rx[TCP_RX_SIZE];
-static u32 tcp_rx_len;
-static bool tcp_fin;
+typedef struct
+{
+    bool used;
+    int type;       // NET_SOCK_TCP or NET_SOCK_UDP
+    int owner_pid;
+    int state;
+    u32 sip;
+    u32 dip;
+    u16 sport;
+    u16 dport;
+    u32 snd_una;
+    u32 snd_nxt;
+    u32 snd_wnd;
+    u32 rcv_nxt;
+    bool peer_fin;
+    bool peer_rst;
+    u32 ack_gen;    // incremented whenever an ACK is requested
+    u32 ack_done;   // ACKs up to this generation have been transmitted
+    u32 adv_win;
 
-static bool tcp_send_seg(u8 flags, const void *data, u32 len)
+    struct
+    {
+        bool used;
+        u32 seq;
+        u16 len;
+        u8 data[TCP_MSS];
+    } ooo[SOCK_OOO_SLOTS];
+
+    u8 rx_buf[SOCK_RX_SIZE];
+    u32 rx_head;
+    u32 rx_tail;
+    u32 rx_len;
+
+    u8 tx_buf[SOCK_TX_SIZE];
+    u32 tx_len;
+    u64 tx_timer_ms;
+    u32 tx_rto_ms;
+    u8 tx_retries;
+} NetSock;
+
+static NetSock socks[NET_MAX_SOCKETS];
+static u16 sock_ephemeral = 41000;
+
+static u32 sock_rx_space(const NetSock *s)
+{
+    return SOCK_RX_SIZE - s->rx_len;
+}
+
+static void sock_rx_push(NetSock *s, const u8 *data, u32 len)
+{
+    for (u32 i = 0; i < len; i++)
+    {
+        s->rx_buf[s->rx_tail] = data[i];
+        s->rx_tail = (s->rx_tail + 1) % SOCK_RX_SIZE;
+    }
+    s->rx_len += len;
+}
+
+static u32 sock_rx_pop(NetSock *s, u8 *dst, u32 cap)
+{
+    u32 n = s->rx_len < cap ? s->rx_len : cap;
+    for (u32 i = 0; i < n; i++)
+    {
+        dst[i] = s->rx_buf[s->rx_head];
+        s->rx_head = (s->rx_head + 1) % SOCK_RX_SIZE;
+    }
+    s->rx_len -= n;
+    return n;
+}
+
+static bool tcp_send_raw(NetSock *s, u32 seq, u8 flags, const void *data, u32 len)
 {
     if (20 + len > 1480)
         return false;
 
+    // Remember which ACK requests this packet covers. Requests made while
+    // ip_send() is polling (reentrant receive processing) have a newer
+    // generation and stay pending until the flush path sends them.
+    u32 ack_gen = s->ack_gen;
+
     tcp_hdr *t = (tcp_hdr *)tcp_buf;
-    t->sport = HTONS(tcp_sport);
-    t->dport = HTONS(tcp_dport);
-    t->seq = HTONL(tcp_snd_nxt);
-    t->ack = HTONL(tcp_rcv_nxt);
+    t->sport = HTONS(s->sport);
+    t->dport = HTONS(s->dport);
+    t->seq = HTONL(seq);
+    t->ack = HTONL(s->rcv_nxt);
     t->off = 5 << 4;
     t->flags = flags;
-    t->win = HTONS(4096);
+    u32 win = sock_rx_space(s);
+    if (win > 65535)
+        win = 65535;
+    t->win = HTONS((u16)win);
     t->csum = 0;
     t->urg = 0;
     if (len)
         memcpy(tcp_buf + 20, data, len);
 
-    // Pseudo-header + TCP segment checksum.
     u8 pseudo[12];
-    u32 s = HTONL(tcp_sip);
-    u32 d = HTONL(tcp_dip);
-    memcpy(pseudo, &s, 4);
-    memcpy(pseudo + 4, &d, 4);
+    u32 ps = HTONL(s->sip);
+    u32 pd = HTONL(s->dip);
+    memcpy(pseudo, &ps, 4);
+    memcpy(pseudo + 4, &pd, 4);
     pseudo[8] = 0;
     pseudo[9] = NET_IP_PROTO_TCP;
     u16 seglen = (u16)(20 + len);
@@ -959,33 +1129,120 @@ static bool tcp_send_seg(u8 flags, const void *data, u32 len)
     sum = sum16(tcp_buf, 20 + len, sum);
     t->csum = HTONS(finish_sum(sum));
 
-    u32 advance = len;
-    if (flags & (TCP_SYN | TCP_FIN))
-        advance++;
-    if (!ip_send(tcp_dip, NET_IP_PROTO_TCP, tcp_buf, 20 + len))
-        return false;
-    tcp_snd_nxt += advance;
-    return true;
+    bool ok = ip_send(s->dip, NET_IP_PROTO_TCP, tcp_buf, 20 + len);
+    if (ok)
+    {
+        s->adv_win = win;
+        if ((flags & TCP_ACK) && s->state != TCP_SYN_SENT)
+        {
+            // Do not regress ack_done if a receive during the send
+            // requested (and maybe transmitted) a newer ACK.
+            if ((i32)(ack_gen - s->ack_done) > 0)
+                s->ack_done = ack_gen;
+        }
+    }
+    return ok;
+}
+
+static bool tcp_send_ack(NetSock *s)
+{
+    return tcp_send_raw(s, s->snd_nxt, TCP_ACK, NULL, 0);
+}
+
+static void tcp_request_ack(NetSock *s)
+{
+    s->ack_gen++;
+    if (s->ack_gen == 0)
+        s->ack_gen++;
+    tcp_send_ack(s);
+}
+
+static bool tcp_flush_busy;
+
+static void tcp_flush_pending(void)
+{
+    if (tcp_flush_busy)
+        return;
+    tcp_flush_busy = true;
+    for (int i = 0; i < NET_MAX_SOCKETS; i++)
+    {
+        NetSock *s = &socks[i];
+        if (s->used && s->type == NET_SOCK_TCP &&
+            s->ack_done != s->ack_gen &&
+            s->state != TCP_CLOSED && s->state != TCP_SYN_SENT)
+            tcp_send_ack(s);
+    }
+    tcp_flush_busy = false;
+}
+
+static void tcp_retransmit_tick(void)
+{
+    if (ip_tx_busy)
+        return;
+    u64 now = now_ms();
+    for (int i = 0; i < NET_MAX_SOCKETS; i++)
+    {
+        NetSock *s = &socks[i];
+        if (!s->used || s->type != NET_SOCK_TCP)
+            continue;
+        if (s->state == TCP_ESTAB || s->state == TCP_CLOSE_WAIT ||
+            s->state == TCP_FIN_WAIT_1 || s->state == TCP_LAST_ACK)
+        {
+            if (s->tx_len > 0 && (now - s->tx_timer_ms) >= s->tx_rto_ms)
+            {
+                if (s->tx_retries >= 6)
+                {
+                    s->peer_rst = true;
+                    s->state = TCP_CLOSED;
+                    s->tx_len = 0;
+                    continue;
+                }
+                u32 chunk = s->tx_len < TCP_MSS ? s->tx_len : TCP_MSS;
+                if (tcp_send_raw(s, s->snd_una, TCP_PSH | TCP_ACK, s->tx_buf, chunk))
+                {
+                    s->tx_retries++;
+                    s->tx_rto_ms *= 2;
+                    if (s->tx_rto_ms > 4000)
+                        s->tx_rto_ms = 4000;
+                }
+                // Whether the transmit succeeded or not, wait one RTO before
+                // trying again. Failed sends (ARP unresolved/busy) must not
+                // consume retry budget or double the timeout.
+                s->tx_timer_ms = now;
+            }
+        }
+    }
 }
 
 static void tcp_input(u32 src, const u8 *p, u32 len)
 {
-    if (len < 20 || tcp_state == TCP_CLOSED)
+    if (len < 20)
         return;
     const tcp_hdr *t = (const tcp_hdr *)p;
-    if (NTOHS(t->sport) != tcp_dport || NTOHS(t->dport) != tcp_sport)
-        return;
-    if (src != tcp_dip)
+    u16 sport = NTOHS(t->sport);
+    u16 dport = NTOHS(t->dport);
+
+    NetSock *s = NULL;
+    for (int i = 0; i < NET_MAX_SOCKETS; i++)
+    {
+        if (socks[i].used && socks[i].type == NET_SOCK_TCP &&
+            socks[i].state != TCP_CLOSED &&
+            socks[i].dip == src && socks[i].dport == sport && socks[i].sport == dport)
+        {
+            s = &socks[i];
+            break;
+        }
+    }
+    if (!s)
         return;
 
     u32 doff = (u32)(t->off >> 4) * 4;
     if (doff < 20 || doff > len)
         return;
 
-    // Verify the TCP checksum over the IPv4 pseudo-header and segment.
     u8 pseudo[12];
     u32 ps = HTONL(src);
-    u32 pd = HTONL(tcp_sip);
+    u32 pd = HTONL(s->sip);
     memcpy(pseudo, &ps, 4);
     memcpy(pseudo + 4, &pd, 4);
     pseudo[8] = 0;
@@ -998,111 +1255,141 @@ static void tcp_input(u32 src, const u8 *p, u32 len)
     u32 seq = NTOHL(t->seq);
     u32 ack = NTOHL(t->ack);
     u8 flags = t->flags;
+    u16 win = NTOHS(t->win);
     const u8 *data = p + doff;
     u32 dlen = len - doff;
 
     if (flags & TCP_RST)
     {
-        tcp_state = TCP_CLOSED;
-        tcp_fin = true;
+        s->peer_rst = true;
+        s->state = TCP_CLOSED;
+        s->tx_len = 0;
         return;
     }
 
-    if (tcp_state == TCP_SYN_SENT)
+    if (s->state == TCP_SYN_SENT)
     {
         if ((flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK) &&
-            ack == tcp_snd_nxt)
+            ack == s->snd_nxt)
         {
-            tcp_rcv_nxt = seq + 1;
-            tcp_state = TCP_ESTAB;
-            tcp_send_seg(TCP_ACK, NULL, 0);
+            s->snd_una = ack;
+            s->snd_wnd = win;
+            s->rcv_nxt = seq + 1;
+            s->state = TCP_ESTAB;
+            tcp_request_ack(s);
         }
         return;
     }
 
-    if (tcp_state != TCP_ESTAB && tcp_state != TCP_CLOSE_WAIT)
-        return;
-
-    if (dlen)
+    // Retransmitted SYN/ACK after the handshake completed: repeat our ACK.
+    if ((flags & TCP_SYN) && s->state == TCP_ESTAB)
     {
-        if (seq == tcp_rcv_nxt)
+        tcp_request_ack(s);
+        return;
+    }
+
+    if (flags & TCP_ACK)
+    {
+        // Ignore stale ACKs and ACKs of unsent sequence space. A stale ACK
+        // must not shrink/replace our current peer receive window.
+        bool acceptable = (i32)(ack - s->snd_una) >= 0 &&
+                          (i32)(ack - s->snd_nxt) <= 0;
+        if (acceptable)
+            s->snd_wnd = win;
+        i32 adv = (i32)(ack - s->snd_una);
+        if (acceptable && adv > 0)
         {
-            u32 room = TCP_RX_SIZE - tcp_rx_len;
-            u32 take = dlen < room ? dlen : room;
-            if (take)
+            u32 acked = (u32)adv;
+            u32 data_acked = acked;
+            if (data_acked > s->tx_len)
+                data_acked = s->tx_len;
+            if (data_acked > 0)
             {
-                memcpy(tcp_rx + tcp_rx_len, data, take);
-                tcp_rx_len += take;
+                if (data_acked < s->tx_len)
+                    memmove(s->tx_buf, s->tx_buf + data_acked,
+                            s->tx_len - data_acked);
+                s->tx_len -= data_acked;
             }
-            tcp_rcv_nxt += dlen;
-            tcp_send_seg(TCP_ACK, NULL, 0);
+            s->snd_una = ack;
+            s->tx_retries = 0;
+            s->tx_rto_ms = 500;
+            s->tx_timer_ms = now_ms();
         }
-        else
+        if (s->state == TCP_FIN_WAIT_1 && ack == s->snd_nxt)
+            s->state = TCP_FIN_WAIT_2;
+        else if (s->state == TCP_LAST_ACK && ack == s->snd_nxt)
+            s->state = TCP_CLOSED;
+    }
+
+    if (dlen > 0 && (s->state == TCP_ESTAB || s->state == TCP_FIN_WAIT_1 || s->state == TCP_FIN_WAIT_2))
+    {
+        if (seq == s->rcv_nxt && dlen <= sock_rx_space(s))
         {
-            // Duplicate or out-of-order: repeat our ACK, the peer retries.
-            tcp_send_seg(TCP_ACK, NULL, 0);
+            sock_rx_push(s, data, dlen);
+            s->rcv_nxt += dlen;
+            // Drain any contiguous out-of-order segments that were waiting
+            // for this gap to be filled.
+            while (1)
+            {
+                int oi = -1;
+                for (int k = 0; k < SOCK_OOO_SLOTS; k++)
+                {
+                    if (s->ooo[k].used && s->ooo[k].seq == s->rcv_nxt &&
+                        s->ooo[k].len <= sock_rx_space(s))
+                    {
+                        oi = k;
+                        break;
+                    }
+                }
+                if (oi < 0)
+                    break;
+                sock_rx_push(s, s->ooo[oi].data, s->ooo[oi].len);
+                s->rcv_nxt += s->ooo[oi].len;
+                s->ooo[oi].used = false;
+            }
         }
-    }
-
-    if ((flags & TCP_FIN) && seq + dlen == tcp_rcv_nxt)
-    {
-        tcp_rcv_nxt++;
-        tcp_fin = true;
-        tcp_state = TCP_CLOSE_WAIT;
-        tcp_send_seg(TCP_ACK, NULL, 0);
-    }
-}
-
-static int tcp_connect(u32 ip, u16 port)
-{
-    u32 isn = (u32)get_timestamp();
-
-    tcp_state = TCP_SYN_SENT;
-    tcp_dip = ip;
-    tcp_dport = port;
-    tcp_sip = own_ip;
-    tcp_sport = (u16)(40000 + (++dhcp_counter % 20000));
-    tcp_snd_nxt = isn;
-    tcp_rcv_nxt = 0;
-    tcp_rx_len = 0;
-    tcp_fin = false;
-
-    if (!tcp_send_seg(TCP_SYN, NULL, 0))
-    {
-        tcp_state = TCP_CLOSED;
-        return -1;
-    }
-
-    u64 last = now_ms();
-    u64 end = last + 3000;
-    while (now_ms() < end)
-    {
-        net_poll();
-        if (tcp_state == TCP_ESTAB)
-            return 0;
-        if (tcp_state == TCP_CLOSED)
-            return -1;
-        if (now_ms() - last > 1000)
+        else if ((i32)(seq - s->rcv_nxt) > 0 && dlen <= TCP_MSS &&
+                 dlen <= sock_rx_space(s))
         {
-            tcp_snd_nxt = isn; // retransmit the same SYN sequence number
-            tcp_send_seg(TCP_SYN, NULL, 0);
-            last = now_ms();
+            // Keep a future segment instead of dropping it. Internet paths
+            // occasionally reorder TCP segments; without this, TLS handshakes
+            // and large responses stall waiting for a retransmission.
+            for (int k = 0; k < SOCK_OOO_SLOTS; k++)
+            {
+                if (s->ooo[k].used && s->ooo[k].seq == seq &&
+                    s->ooo[k].len == (u16)dlen)
+                    break;
+                if (!s->ooo[k].used)
+                {
+                    s->ooo[k].used = true;
+                    s->ooo[k].seq = seq;
+                    s->ooo[k].len = (u16)dlen;
+                    memcpy(s->ooo[k].data, data, dlen);
+                    break;
+                }
+            }
         }
-        net_delay_ms(10);
+        tcp_request_ack(s);
     }
-    tcp_state = TCP_CLOSED;
-    return -1;
-}
 
-static int tcp_read(u8 *dst, u32 cap)
-{
-    u32 n = tcp_rx_len < cap ? tcp_rx_len : cap;
-    if (!n)
-        return 0;
-    memcpy(dst, tcp_rx, n);
-    memmove(tcp_rx, tcp_rx + n, tcp_rx_len - n);
-    tcp_rx_len -= n;
-    return (int)n;
+    if (flags & TCP_FIN)
+    {
+        if (seq + dlen == s->rcv_nxt)
+        {
+            s->rcv_nxt++;
+            s->peer_fin = true;
+            tcp_request_ack(s);
+            if (s->state == TCP_ESTAB)
+                s->state = TCP_CLOSE_WAIT;
+            else if (s->state == TCP_FIN_WAIT_1 || s->state == TCP_FIN_WAIT_2)
+                s->state = TCP_CLOSED;
+        }
+        else if (seq + dlen + 1 == s->rcv_nxt)
+        {
+            // Duplicate FIN: our previous ACK may have been lost.
+            tcp_request_ack(s);
+        }
+    }
 }
 
 // ---------------------------------------------------------------- UDP/IP input
@@ -1140,11 +1427,27 @@ static void udp_input(u32 src, u32 dst, const u8 *p, u32 len)
     const u8 *payload = p + 8;
     u32 plen = ulen - 8;
 
-    (void)src;
     if (dport == 68)
         dhcp_input(payload, plen);
     else if (sport == 53 && dport == dns_sport)
         dns_input(payload, plen);
+    else
+    {
+        for (int i = 0; i < NET_MAX_SOCKETS; i++)
+        {
+            NetSock *s = &socks[i];
+            if (s->used && s->type == NET_SOCK_UDP &&
+                s->sport == dport && (s->dip == 0 || s->dip == src) &&
+                (s->dport == 0 || s->dport == sport))
+            {
+                if (plen <= sock_rx_space(s))
+                {
+                    sock_rx_push(s, payload, plen);
+                }
+                break;
+            }
+        }
+    }
 }
 
 static void ip_input(const u8 *p, u32 len)
@@ -1171,8 +1474,6 @@ static void ip_input(const u8 *p, u32 len)
     dst = NTOHL(dst);
 
     u32 bcast = (own_mask && (dst | own_mask) == 0xFFFFFFFFU) ? 1 : 0;
-    // Before DHCP completes, accept unicast replies too (some servers send
-    // the ACK to the offered address even when the broadcast flag is set).
     if (have_ip && dst != own_ip && dst != 0xFFFFFFFFU && !bcast)
         return;
 
@@ -1202,13 +1503,18 @@ static void eth_input(const u8 *frame, u32 len)
     if (type != ETH_IP)
         return;
 
-    // Cache the sender so replies do not need a fresh ARP exchange.
     const ip_hdr *ip = (const ip_hdr *)(frame + 14);
     if (len >= 34)
     {
         u32 src;
         memcpy(&src, ip->src, 4);
-        arp_cache_add(NTOHL(src), e->src);
+        src = NTOHL(src);
+        // Only learn ARP entries for on-link IPv4 addresses. For off-link
+        // traffic the Ethernet source is the router's MAC; caching that
+        // under every remote server IP fills the cache and evicts the real
+        // gateway entry.
+        if (ip_is_onlink(src) && src != own_ip)
+            arp_cache_add(src, e->src);
     }
     ip_input(frame + 14, len - 14);
 }
@@ -1220,7 +1526,7 @@ static void net_poll(void)
     poll_depth = 1;
 
     genet_update_link();
-    for (int i = 0; i < 8; i++)
+    for (int i = 0; i < 256; i++)
     {
         int n = genet_recv(rx_frame, sizeof(rx_frame));
         if (n <= 0)
@@ -1228,7 +1534,445 @@ static void net_poll(void)
         eth_input(rx_frame, (u32)n);
     }
 
+    // Keep poll_depth set: any transmissions triggered by timers or pending
+    // ACKs must not recurse into net_poll() from inside ip_send()'s ARP
+    // resolution. A missing ARP entry is requested and retried next poll.
+    tcp_retransmit_tick();
+    tcp_flush_pending();
     poll_depth = 0;
+}
+
+static int net_ensure_ready(void)
+{
+    if (!net_ensure_driver())
+        return -11;
+    u64 end = now_ms() + 3000;
+    while (now_ms() < end && !genet_link_up())
+        net_delay_ms(20);
+    if (!genet_link_up())
+        return -12;
+    if (!have_ip && dhcp_run() != 0)
+        return -13;
+    return 0;
+}
+
+int net_dns_resolve(const char *host, u32 *out_ip)
+{
+    if (!host || !out_ip)
+        return NET_ERR_GENERIC;
+    if (!net_enter())
+        return NET_ERR_BUSY;
+    int rc = net_ensure_ready();
+    if (rc == 0)
+        rc = dns_resolve(host, out_ip);
+    net_leave();
+    return rc;
+}
+
+int net_sntp_sync(void)
+{
+    if (!net_enter())
+        return NET_ERR_BUSY;
+    int rc = net_ensure_ready();
+    if (rc != 0)
+    {
+        net_leave();
+        return rc;
+    }
+
+    u32 ntp_ip = 0;
+    if (dns_resolve("time.google.com", &ntp_ip) != 0 &&
+        dns_resolve("pool.ntp.org", &ntp_ip) != 0)
+    {
+        ntp_ip = (216U << 24) | (239U << 16) | (35U << 8) | 0U; // 216.239.35.0
+    }
+    net_leave();
+
+    int sock = net_sock_open(NET_SOCK_UDP, 0);
+    if (sock < 0)
+        return sock;
+    if (net_sock_connect(sock, ntp_ip, 123, 2000) < 0)
+    {
+        net_sock_close(sock);
+        return -1;
+    }
+
+    u8 pkt[48];
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = 0x23; // LI=0, VN=4, Mode=3 (client)
+
+    int s = net_sock_send(sock, pkt, sizeof(pkt), 2000);
+    if (s == (int)sizeof(pkt))
+    {
+        u8 resp[48];
+        int r = net_sock_recv(sock, resp, sizeof(resp), 2000);
+        if (r >= 48)
+        {
+            u32 sec1900 = ((u32)resp[40] << 24) | ((u32)resp[41] << 16) |
+                          ((u32)resp[42] << 8) | (u32)resp[43];
+            if (sec1900 > 2208988800U)
+            {
+                u64 unix_sec = (u64)(sec1900 - 2208988800U);
+                walltime_set_utc(unix_sec);
+                net_sock_close(sock);
+                return 0;
+            }
+        }
+    }
+    net_sock_close(sock);
+    return -1;
+}
+
+int net_sock_open(int type, int owner_pid)
+{
+    if (type != NET_SOCK_TCP && type != NET_SOCK_UDP)
+        return NET_ERR_GENERIC;
+    if (!net_enter())
+        return NET_ERR_BUSY;
+    int idx = -1;
+    for (int i = 0; i < NET_MAX_SOCKETS; i++)
+    {
+        if (!socks[i].used)
+        {
+            memset(&socks[i], 0, sizeof(socks[i]));
+            // Pick a local port not already held by another socket (the
+            // 16-bit ephemeral counter can wrap on long-lived systems).
+            u16 port = sock_ephemeral;
+            for (int tries = 0; tries < 19000; tries++)
+            {
+                port++;
+                if (port < 41000 || port >= 60000)
+                    port = 41001;
+                bool clash = false;
+                for (int j = 0; j < NET_MAX_SOCKETS; j++)
+                {
+                    if (socks[j].used && socks[j].sport == port)
+                    {
+                        clash = true;
+                        break;
+                    }
+                }
+                if (!clash)
+                    break;
+            }
+            sock_ephemeral = port;
+            socks[i].used = true;
+            socks[i].type = type;
+            socks[i].owner_pid = owner_pid;
+            socks[i].state = TCP_CLOSED;
+            socks[i].sport = port;
+            idx = i;
+            break;
+        }
+    }
+    net_leave();
+    return idx;
+}
+
+int net_sock_connect(int sock, u32 ip, u16 port, u32 timeout_ms)
+{
+    if (sock < 0 || sock >= NET_MAX_SOCKETS)
+        return NET_ERR_GENERIC;
+    if (!net_enter())
+        return NET_ERR_BUSY;
+
+    int ready = net_ensure_ready();
+    if (ready != 0)
+    {
+        net_leave();
+        return ready;
+    }
+
+    NetSock *s = &socks[sock];
+    if (!s->used)
+    {
+        net_leave();
+        return NET_ERR_GENERIC;
+    }
+
+    s->sip = own_ip;
+    s->dip = ip;
+    s->dport = port;
+    s->rx_head = s->rx_tail = s->rx_len = 0;
+    s->tx_len = 0;
+    s->peer_fin = false;
+    s->peer_rst = false;
+    s->ack_gen = 0;
+    s->ack_done = 0;
+    s->adv_win = 0;
+    for (int i = 0; i < SOCK_OOO_SLOTS; i++)
+        s->ooo[i].used = false;
+    s->snd_wnd = 0;
+    s->tx_timer_ms = 0;
+    s->tx_rto_ms = 500;
+    s->tx_retries = 0;
+
+    if (s->type == NET_SOCK_UDP)
+    {
+        s->state = TCP_ESTAB;
+        net_leave();
+        return 0;
+    }
+
+    u32 isn = 0;
+    if (rng_bytes(&isn, sizeof(isn)) != 0 || isn == 0)
+        isn = (u32)get_timestamp();
+
+    s->state = TCP_SYN_SENT;
+    s->snd_una = isn;
+    s->snd_nxt = isn + 1;
+    s->rcv_nxt = 0;
+
+    u64 start = now_ms();
+    u64 last_syn = 0;
+    bool syn_sent = false;
+    u64 end = start + (timeout_ms ? timeout_ms : 5000);
+    int rc = NET_ERR_TIMEOUT;
+    while (now_ms() < end)
+    {
+        if (!syn_sent || now_ms() - last_syn >= 1000)
+        {
+            // A failed transmit (for example ARP still resolving) must not
+            // abort the connect; keep retrying until the deadline.
+            tcp_send_raw(s, isn, TCP_SYN, NULL, 0);
+            last_syn = now_ms();
+            syn_sent = true;
+        }
+        net_poll();
+        if (s->state == TCP_ESTAB)
+        {
+            rc = 0;
+            break;
+        }
+        if (s->peer_rst || s->state == TCP_CLOSED)
+        {
+            rc = NET_ERR_RESET;
+            break;
+        }
+        net_delay_ms(5);
+    }
+    if (rc != 0)
+    {
+        s->state = TCP_CLOSED;
+        s->tx_len = 0;
+    }
+
+    net_leave();
+    return rc;
+}
+
+int net_sock_send(int sock, const void *buf, u32 len, u32 timeout_ms)
+{
+    if (sock < 0 || sock >= NET_MAX_SOCKETS || (!buf && len > 0))
+        return NET_ERR_GENERIC;
+    if (len == 0)
+        return 0;
+    if (!net_enter())
+        return NET_ERR_BUSY;
+
+    NetSock *s = &socks[sock];
+    if (!s->used)
+    {
+        net_leave();
+        return NET_ERR_GENERIC;
+    }
+
+    if (s->type == NET_SOCK_UDP)
+    {
+        u32 n = len > 1472 ? 1472 : len;
+        bool ok = udp_send(s->dip, s->sport, s->dport, buf, n);
+        net_leave();
+        return ok ? (int)n : NET_ERR_GENERIC;
+    }
+
+    const u8 *src = (const u8 *)buf;
+    u32 sent = 0;
+    u64 end = now_ms() + (timeout_ms ? timeout_ms : 5000);
+
+    while (sent < len)
+    {
+        net_poll();
+        if (s->peer_rst || s->state == TCP_CLOSED)
+        {
+            net_leave();
+            return sent ? (int)sent : NET_ERR_RESET;
+        }
+        if (s->state != TCP_ESTAB && s->state != TCP_CLOSE_WAIT)
+        {
+            net_leave();
+            return sent ? (int)sent : NET_ERR_RESET;
+        }
+
+        u32 tx_space = SOCK_TX_SIZE - s->tx_len;
+        u32 in_flight = s->snd_nxt - s->snd_una;
+        u32 wnd_avail = (s->snd_wnd > in_flight) ?
+                        (s->snd_wnd - in_flight) : 0;
+        u32 chunk = len - sent;
+        if (chunk > tx_space)
+            chunk = tx_space;
+        if (chunk > wnd_avail)
+            chunk = wnd_avail;
+        if (chunk > TCP_MSS)
+            chunk = TCP_MSS;
+
+        // Zero-window persist probe: with no unacked data and a closed peer
+        // window, send one byte to elicit an ACK/window update. The byte is
+        // tracked in tx_buf like ordinary sent data so retransmission and
+        // ACK processing work unchanged.
+        if (chunk == 0 && tx_space > 0 && s->tx_len == 0 && wnd_avail == 0)
+            chunk = 1;
+
+        if (chunk > 0)
+        {
+            memcpy(s->tx_buf + s->tx_len, src + sent, chunk);
+            bool first = (s->tx_len == 0);
+            if (first)
+            {
+                s->tx_timer_ms = now_ms();
+                s->tx_rto_ms = 500;
+                s->tx_retries = 0;
+            }
+            u32 seq = s->snd_nxt;
+            s->tx_len += chunk;
+            s->snd_nxt += chunk;
+            bool ok = tcp_send_raw(s, seq, TCP_PSH | TCP_ACK, src + sent, chunk);
+            // Start the retransmission timer when the first segment actually
+            // leaves (ARP resolution inside ip_send() can take time).
+            if (first && ok)
+                s->tx_timer_ms = now_ms();
+            sent += chunk;
+            continue;
+        }
+
+        if (now_ms() >= end)
+        {
+            net_leave();
+            return sent ? (int)sent : NET_ERR_TIMEOUT;
+        }
+        net_delay_ms(2);
+    }
+
+    net_leave();
+    return (int)sent;
+}
+
+int net_sock_recv(int sock, void *buf, u32 len, u32 timeout_ms)
+{
+    if (sock < 0 || sock >= NET_MAX_SOCKETS || !buf || len == 0)
+        return NET_ERR_GENERIC;
+    if (!net_enter())
+        return NET_ERR_BUSY;
+
+    NetSock *s = &socks[sock];
+    if (!s->used)
+    {
+        net_leave();
+        return NET_ERR_GENERIC;
+    }
+
+    u64 end = now_ms() + (timeout_ms ? timeout_ms : 5000);
+    while (1)
+    {
+        net_poll();
+        if (s->rx_len > 0)
+        {
+            u32 n = sock_rx_pop(s, (u8 *)buf, len);
+            // Tell the peer that receive buffer space opened up. Without
+            // this a zero/small advertised window can stall forever when
+            // the peer fills the window and waits for an update.
+            if (s->type == NET_SOCK_TCP &&
+                (s->state == TCP_ESTAB || s->state == TCP_FIN_WAIT_1 ||
+                 s->state == TCP_FIN_WAIT_2 || s->state == TCP_CLOSE_WAIT))
+            {
+                u32 space = sock_rx_space(s);
+                if (space >= s->adv_win + 2 * TCP_MSS ||
+                    (s->adv_win < 2 * TCP_MSS && space >= 2 * TCP_MSS))
+                    tcp_request_ack(s);
+            }
+            net_leave();
+            return (int)n;
+        }
+        if (s->peer_fin || s->state == TCP_CLOSE_WAIT)
+        {
+            net_leave();
+            return 0; // clean EOF
+        }
+        if (s->peer_rst || s->state == TCP_CLOSED)
+        {
+            net_leave();
+            return NET_ERR_RESET;
+        }
+        if (now_ms() >= end)
+        {
+            net_leave();
+            return NET_ERR_TIMEOUT;
+        }
+        net_delay_ms(2);
+    }
+}
+
+int net_sock_close(int sock)
+{
+    if (sock < 0 || sock >= NET_MAX_SOCKETS)
+        return NET_ERR_GENERIC;
+    if (!net_enter())
+        return NET_ERR_BUSY;
+
+    NetSock *s = &socks[sock];
+    if (!s->used)
+    {
+        net_leave();
+        return 0;
+    }
+
+    if (s->type == NET_SOCK_TCP &&
+        (s->state == TCP_ESTAB || s->state == TCP_CLOSE_WAIT))
+    {
+        u32 fin_seq = s->snd_nxt;
+        s->snd_nxt++;
+        s->state = (s->state == TCP_ESTAB) ? TCP_FIN_WAIT_1 : TCP_LAST_ACK;
+
+        u64 end = now_ms() + 2000;
+        u64 last_fin = 0;
+        bool fin_sent = false;
+        while (now_ms() < end && s->state != TCP_CLOSED)
+        {
+            // Let tcp_retransmit_tick() drain any queued data first; FIN
+            // is retransmitted until its ACK arrives.
+            net_poll();
+            if ((s->state == TCP_FIN_WAIT_1 || s->state == TCP_LAST_ACK) &&
+                s->tx_len == 0 &&
+                (!fin_sent || now_ms() - last_fin >= 200))
+            {
+                tcp_send_raw(s, fin_seq, TCP_FIN | TCP_ACK, NULL, 0);
+                last_fin = now_ms();
+                fin_sent = true;
+            }
+            net_delay_ms(5);
+        }
+    }
+
+    s->used = false;
+    s->state = TCP_CLOSED;
+    s->tx_len = 0;
+    s->rx_len = 0;
+    s->ack_gen = 0;
+    s->ack_done = 0;
+    s->peer_fin = false;
+    s->peer_rst = false;
+    net_leave();
+    return 0;
+}
+
+void net_close_pid(int pid)
+{
+    if (pid <= 0)
+        return;
+    for (int i = 0; i < NET_MAX_SOCKETS; i++)
+    {
+        if (socks[i].used && socks[i].owner_pid == pid)
+            net_sock_close(i);
+    }
 }
 
 // ---------------------------------------------------------------- HTTP
@@ -1281,94 +2025,54 @@ int net_http_get(const char *url, char *out, int cap)
 {
     if (cap <= 1)
         return -1;
-    if (!net_enter())
-        return -4;
 
     char host[128];
     char path[256];
     u16 port;
     u32 ip;
-    int rc = -1;
-    sbuf req;
 
     if (parse_url(url, host, sizeof(host), path, sizeof(path), &port) != 0)
-    {
-        net_leave();
         return -10;
+    if (net_dns_resolve(host, &ip) != 0)
+        return -14;
+
+    int sock = net_sock_open(NET_SOCK_TCP, 0);
+    if (sock < 0)
+        return -4;
+    if (net_sock_connect(sock, ip, port, 5000) != 0)
+    {
+        net_sock_close(sock);
+        return -15;
     }
 
-    if (!net_ensure_driver())
-    {
-        rc = -11; // driver init failed
-        goto out;
-    }
-    {
-        u64 end = now_ms() + 3000;
-        while (now_ms() < end && !genet_link_up())
-            net_delay_ms(20);
-        if (!genet_link_up())
-        {
-            rc = -12; // link never came up
-            goto out;
-        }
-    }
-    if (!have_ip && dhcp_run() != 0)
-    {
-        rc = -13; // DHCP failed
-        goto out;
-    }
-    if (dns_resolve(host, &ip) != 0)
-    {
-        rc = -14; // DNS failed
-        goto out;
-    }
-    if (tcp_connect(ip, port) != 0)
-    {
-        rc = -15; // TCP connect failed
-        goto out;
-    }
-
-    req.buf = (char *)tx_frame;
-    req.cap = 512;
-    req.len = 0;
+    char reqbuf[512];
+    sbuf req = {reqbuf, sizeof(reqbuf), 0};
     sb_puts(&req, "GET ");
     sb_puts(&req, path);
     sb_puts(&req, " HTTP/1.0\r\nHost: ");
     sb_puts(&req, host);
     sb_puts(&req, "\r\nUser-Agent: xv6-rpi4\r\nConnection: close\r\n\r\n");
-    if (!tcp_send_seg(TCP_PSH | TCP_ACK, tx_frame, (u32)req.len))
+
+    if (net_sock_send(sock, reqbuf, (u32)req.len, 5000) != req.len)
     {
-        rc = -16; // TCP send failed
-        goto out;
+        net_sock_close(sock);
+        return -16;
     }
 
     int total = 0;
-    u64 end = now_ms() + 10000;
-    while (now_ms() < end && total < cap - 1)
+    while (total < cap - 1)
     {
-        net_poll();
-        int n = tcp_read((u8 *)out + total, (u32)(cap - 1 - total));
-        if (n > 0)
-        {
-            total += n;
-            continue;
-        }
-        if (tcp_fin)
+        int n = net_sock_recv(sock, out + total, (u32)(cap - 1 - total), 10000);
+        if (n <= 0)
             break;
-        net_delay_ms(10);
+        total += n;
     }
-    if (tcp_state == TCP_ESTAB || tcp_state == TCP_CLOSE_WAIT)
-        tcp_send_seg(TCP_FIN | TCP_ACK, NULL, 0);
-    tcp_state = TCP_CLOSED;
+    net_sock_close(sock);
 
     out[total] = 0;
     if (total <= 0)
-    {
-        rc = -17; // connected but no response data
-        goto out;
-    }
+        return -17;
 
-    // Drop the HTTP headers; the browser only renders the body.
     int body = 0;
     for (int i = 0; i + 3 < total; i++)
     {
@@ -1386,16 +2090,7 @@ int net_http_get(const char *url, char *out, int cap)
         out[n] = 0;
         total = n;
     }
-    rc = total;
-
-out:
-    if (tcp_state == TCP_ESTAB || tcp_state == TCP_CLOSE_WAIT)
-    {
-        tcp_send_seg(TCP_FIN | TCP_ACK, NULL, 0);
-        tcp_state = TCP_CLOSED;
-    }
-    net_leave();
-    return rc;
+    return total;
 }
 
 // ---------------------------------------------------------------- info/ping

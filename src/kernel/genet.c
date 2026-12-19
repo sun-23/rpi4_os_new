@@ -839,6 +839,67 @@ void genet_get_phy(u32 *bmcr, u32 *bmsr, u32 *adv, u32 *lpa, u32 *c1000,
         *s1000 = mdio_read(0x0A);
 }
 
+// Recover from a TX descriptor that never completed. The timed-out
+// descriptor still points at tx_buf, so the buffer must not be reused while
+// the hardware could still be reading it. Stop the TX DMA engines and wait
+// for them to acknowledge the stop; only then recycle tx_buf and reset the
+// TX rings/indices.
+static bool tx_dma_reset(void)
+{
+    u32 ctrl = GR(TDMA_G(DMA_CTRL));
+    u32 tx_mask = DMA_EN | (0xFU << DMA_RING_BUF_EN_SHIFT) |
+                  (1U << (16 + DMA_RING_BUF_EN_SHIFT));
+
+    GW(TDMA_G(DMA_CTRL), ctrl & ~tx_mask);
+    arch_dsb_sy();
+
+    bool stopped = false;
+    for (u32 i = 0; i < 1000; i++)
+    {
+        if (GR(TDMA_G(DMA_STATUS)) & DMA_DISABLED)
+        {
+            stopped = true;
+            break;
+        }
+        genet_udelay(1);
+    }
+
+    if (!stopped)
+    {
+        // Hardware may still own the old buffer; allocate a fresh one and
+        // leave the old page untouched rather than corrupting an in-flight
+        // descriptor.
+        u8 *fresh = kalloc_dma(1);
+        if (!fresh)
+        {
+            tx_buf = NULL;
+            return false;
+        }
+        tx_buf = fresh;
+    }
+
+    GW(G_UMAC + UMAC_TX_FLUSH, 1);
+    genet_udelay(10);
+    GW(G_UMAC + UMAC_TX_FLUSH, 0);
+
+    for (u32 i = 0; i < 4; i++)
+        tx_ring_init(i, 32, i * 32, (i + 1) * 32);
+    tx_ring_init(16, TX_BD_COUNT, TX_BD_START, TX_BD_START + TX_BD_COUNT);
+    tx_index = 0;
+
+    u32 ring_cfg = GR(TDMA_G(DMA_RING_CFG));
+    ring_cfg |= 0xFU | (1U << 16);
+    GW(TDMA_G(DMA_RING_CFG), ring_cfg);
+
+    u32 new_ctrl = (0xFU << DMA_RING_BUF_EN_SHIFT) |
+                   (1U << (16 + DMA_RING_BUF_EN_SHIFT));
+    GW(TDMA_G(DMA_CTRL), new_ctrl);
+    arch_dsb_sy();
+    GW(TDMA_G(DMA_CTRL), new_ctrl | DMA_EN);
+    arch_dsb_sy();
+    return true;
+}
+
 bool genet_send(const void *data, u32 len)
 {
     if (!inited || !tx_buf || len == 0 || len > MAX_FRAME)
@@ -867,17 +928,20 @@ bool genet_send(const void *data, u32 len)
                    DMA_TX_APPEND_CRC | DMA_SOP | DMA_EOP);
     arch_dsb_sy();
 
+    // Producer index space is 16 bits; the upper half carries discard counts.
     tx_index = (tx_index + 1) & 0xFFFF;
     GW(TDMA_R(16, RING_PROD_INDEX), tx_index);
+    arch_dsb_sy();
 
     u64 start = get_timestamp();
-    u64 timeout = u64_freq / 50; // 20 ms
+    u64 timeout = u64_freq / 10; // 100 ms
     while ((GR(TDMA_R(16, RING_CONS_INDEX)) & 0xFFFF) != tx_index)
     {
         if (get_timestamp() - start > timeout)
         {
             stat_tx_err++;
             kprintf("genet: TX timeout\n");
+            tx_dma_reset();
             return false;
         }
         genet_udelay(50);
@@ -905,16 +969,18 @@ int genet_recv(void *buf, u32 cap)
         // Block at the start of the buffer; the descriptor length/status
         // word is not used for RX in that mode.
         u32 status = device_get_u32((u64)rx_buf[slot]);
-        u32 len = (status >> DMA_BUFLENGTH_SHIFT) & 0xFFFF;
+        u32 len = (status >> DMA_BUFLENGTH_SHIFT) & 0xFFF;
         u32 flags = status & 0xFFFF;
-
-        rx_cons = (rx_cons + 1) & 0xFFFF;
-        GW(RDMA_R(16, RDMA_CONS_INDEX), rx_cons);
+        u32 next_cons = (rx_cons + 1) & 0xFFFF;
 
         bool bad = !(flags & DMA_SOP) || !(flags & DMA_EOP) ||
                    (flags & (0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0010));
         if (bad || len < 66 || len > RX_BUF_LENGTH)
         {
+            // Release a rejected descriptor only after reading its status.
+            arch_dsb_sy();
+            rx_cons = next_cons;
+            GW(RDMA_R(16, RDMA_CONS_INDEX), rx_cons);
             stat_rx_bad++;
             continue;
         }
@@ -926,6 +992,11 @@ int genet_recv(void *buf, u32 cap)
         if (len > cap)
             len = cap;
         memcpy(buf, rx_buf[slot] + 66, len);
+        // Copy the frame out before returning the descriptor to the RX DMA
+        // ring; otherwise a new arriving frame can overwrite the buffer.
+        arch_dsb_sy();
+        rx_cons = next_cons;
+        GW(RDMA_R(16, RDMA_CONS_INDEX), rx_cons);
         stat_rx_ok++;
         result = (int)len;
         break;

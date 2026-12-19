@@ -22,6 +22,7 @@
 #include "pcie.h"
 #include "pwm_audio.h"
 #include "usb_audio.h"
+#include "rng.h"
 
 extern void trapret(void);
 
@@ -138,6 +139,7 @@ void kmain(void)
     fb_boot_stage(3);
 
     bool pcie_ok = pcie_init();
+    rng_init();
 
     // Hardware diagnostics without dtoverlay=disable-bt: the firmware routes
     // GPIO14/15 to the AUX mini UART by default. Switch to it *before* xHCI

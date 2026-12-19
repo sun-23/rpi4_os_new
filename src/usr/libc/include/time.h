@@ -18,3 +18,5 @@ struct tm
 
 time_t time(time_t *tloc);
 struct tm *localtime(const time_t *timep);
+struct tm *gmtime(const time_t *timep);
+struct tm *gmtime_r(const time_t *timep, struct tm *result);

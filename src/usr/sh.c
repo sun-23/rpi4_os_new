@@ -1,4 +1,5 @@
 #include "os_lib.h"
+#include "tls/http_client.h"
 #include "wl_proto.h"
 #include <unistd.h>
 #include <stdlib.h>
@@ -489,22 +490,93 @@ static void cmd_ping(const char *host)
         printf("ping: failed (%d)\n", n);
 }
 
+static u8 *load_test_ca(usize *out_len)
+{
+    *out_len = 0;
+    FILE *f = fopen("/TESTCA.PEM", "r");
+    if (!f)
+        return NULL;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0)
+    {
+        fclose(f);
+        return NULL;
+    }
+    u8 *buf = malloc((usize)sz + 1);
+    if (!buf)
+    {
+        fclose(f);
+        return NULL;
+    }
+    usize n = fread(buf, 1, (usize)sz, f);
+    fclose(f);
+    if (n != (usize)sz)
+    {
+        free(buf);
+        return NULL;
+    }
+    buf[n] = 0;
+    *out_len = n + 1;
+    return buf;
+}
+
+static void ensure_https_time(void)
+{
+    if (os_get_time() == 0)
+    {
+        if (net_sntp() != 0)
+            os_set_time(1797484800ULL);
+    }
+}
+
 static void cmd_browse(const char *url)
 {
     if (!url || !*url)
-        url = "http://example.com/";
+        url = "https://example.com/";
 
     net_autoload();
+    if (net_configured() <= 0)
+        net_dhcp();
+    ensure_https_time();
+
+    usize ca_len = 0;
+    u8 *ca = load_test_ca(&ca_len);
+
+    HttpOptions opt;
+    memset(&opt, 0, sizeof(opt));
+    opt.timeout_ms = 15000;
+    opt.max_body_bytes = sizeof(browser_page) - 1;
+    opt.ca_pem = ca;
+    opt.ca_pem_len = ca_len;
+    opt.skip_sntp = true;
+
+    HttpResponse resp;
+    memset(&resp, 0, sizeof(resp));
+
     printf("browse: GET %s\n", url);
-    int n = net_http_get(url, browser_page, sizeof(browser_page) - 1);
-    if (n < 0)
+    int rc = http_get(url, &resp, &opt);
+    if (rc != HTTP_OK)
     {
-        printf("browse: failed (%d)\n", n);
+        printf("browse: failed (%d status=%d)\n", rc, resp.status_code);
+        http_response_free(&resp);
+        free(ca);
         return;
     }
+
+    usize n = resp.body_len;
+    if (n > sizeof(browser_page) - 1)
+        n = sizeof(browser_page) - 1;
+    if (resp.body && n)
+        memcpy(browser_page, resp.body, n);
     browser_page[n] = 0;
-    browser_render(browser_page, n);
-    printf("\n[browse] %d bytes\n", n);
+    browser_render(browser_page, (int)n);
+    printf("\n[browse] %llu bytes, status=%d\n",
+           (unsigned long long)n, resp.status_code);
+
+    http_response_free(&resp);
+    free(ca);
 }
 
 static int ip_aton(const char *s, u32 *out)

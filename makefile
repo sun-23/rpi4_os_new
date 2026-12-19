@@ -26,6 +26,7 @@ QEMU_TMPDIR := $(CURDIR)/build/tmp
 CC      := $(CROSS)gcc
 AS      := $(CROSS)as
 LD      := $(CROSS)ld
+AR      := $(CROSS)ar
 OBJCOPY := $(CROSS)objcopy
 OBJDUMP := $(CROSS)objdump
 
@@ -60,7 +61,7 @@ KERN_OBJS := $(patsubst $(KERN_DIR)/%.S,$(BUILD_DIR)/kernel/%.o,$(KERN_ASM)) \
 USR_SRCS := $(wildcard $(USR_DIR)/*.c)
 USR_BINS := $(patsubst $(USR_DIR)/%.c,$(BUILD_DIR)/usr/%,$(USR_SRCS))
 
-USR_PROGS := init sh ls cat fbdemo testmouse testcow testfat testusb testlibc tone compositor wl_term wl_paint wl_browser wl_explorer wl_notes
+USR_PROGS := init sh ls cat fbdemo testmouse testcow testfat testusb testlibc tone compositor wl_term wl_paint wl_browser wl_explorer wl_notes testhttps
 USR_ELFS  := $(addprefix $(BUILD_DIR)/usr/,$(addsuffix .elf,$(USR_PROGS)))
 
 # doomgeneric port (Steps 4-7)
@@ -68,7 +69,8 @@ DOOM_DIR  := third_party/doomgeneric/doomgeneric
 DOOM_ELF  := $(BUILD_DIR)/usr/DOOM.ELF
 DOOM_WAD  ?= third_party/doomgeneric/DOOM1.WAD
 DOOM_SRCS := $(wildcard $(DOOM_DIR)/*.c) $(wildcard $(DOOM_DIR)/*.h)
-SD_FILES  := $(USR_ELFS) $(DOOM_ELF) NET.CFG
+TESTCA_PEM := $(wildcard TESTCA.PEM)
+SD_FILES  := $(USR_ELFS) $(DOOM_ELF) NET.CFG $(TESTCA_PEM)
 ifneq ($(wildcard $(DOOM_WAD)),)
 SD_FILES  += $(DOOM_WAD)
 endif
@@ -110,7 +112,7 @@ BOOT_FILES += $(START4_ELF) $(FIXUP4_DAT)
 endif
 endif
 
-SD2_ROOT_FILES := $(USR_ELFS) $(DOOM_ELF) NET.CFG
+SD2_ROOT_FILES := $(USR_ELFS) $(DOOM_ELF) NET.CFG $(TESTCA_PEM)
 ifneq ($(wildcard $(DOOM_WAD)),)
 SD2_ROOT_FILES += $(DOOM_WAD)
 endif
@@ -160,7 +162,48 @@ $(BOOT_KERNEL): $(TARGET_IMG)
 # 	@mkdir -p $(dir $@)
 # 	$(CC) $(USR_CFLAGS) $(USR_LDFLAGS) $< -o $@
 
-USR_HDRS := $(wildcard $(USR_DIR)/*.h) $(wildcard $(USR_DIR)/libc/include/*.h) $(wildcard $(USR_DIR)/libc/include/sys/*.h)
+USR_HDRS := $(wildcard $(USR_DIR)/*.h) $(wildcard $(USR_DIR)/libc/include/*.h) $(wildcard $(USR_DIR)/libc/include/sys/*.h) $(wildcard $(USR_DIR)/tls/*.h)
+
+# Mbed TLS 3.6 LTS static library for user-space HTTPS/TLS
+MBEDTLS_DIR := third_party/mbedtls
+MBEDTLS_LIB := $(BUILD_DIR)/mbedtls/libmbedtls.a
+MBEDTLS_LIB_SRCS := $(filter-out $(MBEDTLS_DIR)/library/net_sockets.c,$(wildcard $(MBEDTLS_DIR)/library/*.c))
+MBEDTLS_OBJS := $(patsubst $(MBEDTLS_DIR)/library/%.c,$(BUILD_DIR)/mbedtls/%.o,$(MBEDTLS_LIB_SRCS)) \
+                $(BUILD_DIR)/mbedtls/tls_platform.o
+MBEDTLS_CFLAGS := -Wall -O2 -ffreestanding -nostdlib -nostartfiles -mcpu=cortex-a72 \
+                  -fno-pic -fno-pie -fno-stack-protector -U__linux__ -U__unix__ \
+                  -I$(USR_DIR)/libc/include -I$(USR_DIR) -I$(USR_DIR)/tls \
+                  -I$(MBEDTLS_DIR)/include -I$(MBEDTLS_DIR)/library \
+                  -DMBEDTLS_CONFIG_FILE='"rpi4_mbedtls_config.h"'
+
+$(BUILD_DIR)/mbedtls/%.o: $(MBEDTLS_DIR)/library/%.c $(USR_DIR)/tls/rpi4_mbedtls_config.h
+	@mkdir -p $(dir $@)
+	$(CC) $(MBEDTLS_CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/mbedtls/tls_platform.o: $(USR_DIR)/tls/tls_platform.c $(USR_DIR)/tls/rpi4_mbedtls_config.h
+	@mkdir -p $(dir $@)
+	$(CC) $(MBEDTLS_CFLAGS) -c $< -o $@
+
+$(MBEDTLS_LIB): $(MBEDTLS_OBJS)
+	$(AR) rcs $@ $^
+
+$(BUILD_DIR)/usr/testhttps.elf: $(USR_DIR)/testhttps.c $(USR_DIR)/tls/http_client.c $(USR_DIR)/tls/http_client.h $(USR_DIR)/tls/miniz_tinfl.c $(USR_DIR)/tls/ca_bundle.h $(MBEDTLS_LIB) $(USR_DIR)/os_lib.c $(USR_DIR)/libc/libc.c $(USR_DIR)/wl_client.c $(USR_DIR)/user.ld $(USR_HDRS)
+	@mkdir -p $(dir $@)
+	$(CC) $(USR_CFLAGS) -U__linux__ -U__unix__ -DMINIZ_NO_DEFLATE_APIS -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_STDIO -I$(USR_DIR)/tls -I$(MBEDTLS_DIR)/include -DMBEDTLS_CONFIG_FILE='"rpi4_mbedtls_config.h"' $(USR_LDFLAGS) $< $(USR_DIR)/tls/http_client.c $(USR_DIR)/tls/miniz_tinfl.c $(USR_DIR)/os_lib.c $(USR_DIR)/libc/libc.c $(USR_DIR)/wl_client.c $(MBEDTLS_LIB) -o $@
+
+# sh and the GUI browser use the same user-space HTTPS client.
+TLS_USER_FLAGS = -U__linux__ -U__unix__ -DMINIZ_NO_DEFLATE_APIS -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_STDIO -I$(USR_DIR)/tls -I$(MBEDTLS_DIR)/include -DMBEDTLS_CONFIG_FILE='"rpi4_mbedtls_config.h"'
+TLS_USER_RUNTIME = $(USR_DIR)/tls/http_client.c $(USR_DIR)/tls/miniz_tinfl.c $(USR_DIR)/tls/ca_bundle.h $(MBEDTLS_LIB)
+TLS_USER_DEPS = $(USR_DIR)/tls/http_client.c $(USR_DIR)/tls/http_client.h $(USR_DIR)/tls/miniz_tinfl.c $(USR_DIR)/tls/ca_bundle.h $(MBEDTLS_LIB) $(USR_DIR)/os_lib.c $(USR_DIR)/libc/libc.c $(USR_DIR)/wl_client.c $(USR_DIR)/user.ld $(USR_HDRS)
+
+$(BUILD_DIR)/usr/sh.elf: $(USR_DIR)/sh.c $(TLS_USER_DEPS)
+	@mkdir -p $(dir $@)
+	$(CC) $(USR_CFLAGS) $(TLS_USER_FLAGS) $(USR_LDFLAGS) $< $(TLS_USER_RUNTIME) $(USR_DIR)/os_lib.c $(USR_DIR)/libc/libc.c $(USR_DIR)/wl_client.c -o $@
+
+$(BUILD_DIR)/usr/wl_browser.elf: $(USR_DIR)/wl_browser.c $(TLS_USER_DEPS)
+	@mkdir -p $(dir $@)
+	$(CC) $(USR_CFLAGS) $(TLS_USER_FLAGS) $(USR_LDFLAGS) $< $(TLS_USER_RUNTIME) $(USR_DIR)/os_lib.c $(USR_DIR)/libc/libc.c $(USR_DIR)/wl_client.c -o $@
+
 $(BUILD_DIR)/usr/%.elf: $(USR_DIR)/%.c $(USR_DIR)/os_lib.c $(USR_DIR)/libc/libc.c $(USR_DIR)/wl_client.c $(USR_DIR)/user.ld $(USR_HDRS)
 	@mkdir -p $(dir $@)
 	$(CC) $(USR_CFLAGS) $(USR_LDFLAGS) $< $(USR_DIR)/os_lib.c $(USR_DIR)/libc/libc.c $(USR_DIR)/wl_client.c -o $@
@@ -231,7 +274,7 @@ flash: $(SD2_IMG)
 # partition, start4.elf, fixup4.dat and overlays/), then copy everything from
 # build/sd-card/ onto the boot partition, overwriting kernel8.img/config.txt.
 PAYLOAD_DIR := $(BUILD_DIR)/sd-card
-PAYLOAD_FILES := $(BOOT_KERNEL) $(USR_ELFS) $(DOOM_ELF) NET.CFG
+PAYLOAD_FILES := $(BOOT_KERNEL) $(USR_ELFS) $(DOOM_ELF) NET.CFG $(TESTCA_PEM)
 ifneq ($(wildcard $(DOOM_WAD)),)
 PAYLOAD_FILES += $(DOOM_WAD)
 endif
@@ -241,7 +284,7 @@ payload: $(PAYLOAD_FILES) config-pi-os.txt
 	@mkdir -p $(PAYLOAD_DIR)
 	@cp $(BOOT_KERNEL) $(PAYLOAD_DIR)/kernel8.img
 	@cp config-pi-os.txt $(PAYLOAD_DIR)/config.txt
-	@for f in $(USR_ELFS) $(DOOM_ELF) $(DOOM_WAD) NET.CFG; do \
+	@for f in $(USR_ELFS) $(DOOM_ELF) $(DOOM_WAD) NET.CFG $(TESTCA_PEM); do \
 		[ -f "$$f" ] || continue; \
 		n=$$(basename "$$f"); \
 		b=$${n%%.*}; e=$${n##*.}; \
@@ -258,7 +301,7 @@ payload: $(PAYLOAD_FILES) config-pi-os.txt
 # hand-built SD image are required.
 EMBED_BUILD := $(BUILD_DIR)/embed
 EMBED_PAYLOAD_MB ?= 36
-EMBED_FILES := $(USR_ELFS) $(DOOM_ELF) NET.CFG
+EMBED_FILES := $(USR_ELFS) $(DOOM_ELF) NET.CFG $(TESTCA_PEM)
 ifneq ($(wildcard $(DOOM_WAD)),)
 EMBED_FILES += $(DOOM_WAD)
 endif
@@ -344,6 +387,7 @@ run-usb-audio: $(TARGET_IMG) $(QEMU_TMPDIR) sd-check
 		$(QEMU_USB_FLAGS) \
 		-audiodev $(QEMU_AUDIODEV),id=snd0 \
 		-device usb-audio,bus=xhci.0,audiodev=snd0 \
+		-nic socket,connect=127.0.0.1:12345 \
 		-display $(DISPLAY_MODE) \
 		-serial stdio
 

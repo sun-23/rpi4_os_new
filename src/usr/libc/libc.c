@@ -271,6 +271,98 @@ int atoi(const char *s)
 }
 
 int abs(int v) { return v < 0 ? -v : v; }
+
+void abort(void)
+{
+    exit(134);
+}
+
+static int digit_val(char c, int base)
+{
+    int v = -1;
+    if (c >= '0' && c <= '9')
+        v = c - '0';
+    else if (c >= 'a' && c <= 'z')
+        v = c - 'a' + 10;
+    else if (c >= 'A' && c <= 'Z')
+        v = c - 'A' + 10;
+    return (v >= 0 && v < base) ? v : -1;
+}
+
+unsigned long strtoul(const char *nptr, char **endptr, int base)
+{
+    const char *s = nptr;
+    while (isspace((unsigned char)*s))
+        s++;
+    int neg = 0;
+    if (*s == '+' || *s == '-')
+    {
+        neg = (*s == '-');
+        s++;
+    }
+    if ((base == 0 || base == 16) && s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))
+    {
+        base = 16;
+        s += 2;
+    }
+    else if (base == 0)
+    {
+        base = (s[0] == '0') ? 8 : 10;
+    }
+    unsigned long acc = 0;
+    int any = 0;
+    for (;; s++)
+    {
+        int d = digit_val(*s, base);
+        if (d < 0)
+            break;
+        acc = acc * (unsigned long)base + (unsigned long)d;
+        any = 1;
+    }
+    if (endptr)
+        *endptr = (char *)(any ? s : nptr);
+    return neg ? (unsigned long)(-(long)acc) : acc;
+}
+
+long strtol(const char *nptr, char **endptr, int base)
+{
+    const char *s = nptr;
+    while (isspace((unsigned char)*s))
+        s++;
+    int neg = 0;
+    if (*s == '+' || *s == '-')
+    {
+        neg = (*s == '-');
+        s++;
+    }
+    char *ep = NULL;
+    unsigned long u = strtoul(s, &ep, base);
+    if (endptr)
+        *endptr = (ep == s) ? (char *)nptr : ep;
+    return neg ? -(long)u : (long)u;
+}
+
+void *memchr(const void *s, int c, usize n)
+{
+    const unsigned char *p = (const unsigned char *)s;
+    unsigned char uc = (unsigned char)c;
+    for (usize i = 0; i < n; i++)
+    {
+        if (p[i] == uc)
+            return (void *)(p + i);
+    }
+    return NULL;
+}
+
+char *strcat(char *dst, const char *src)
+{
+    char *d = dst;
+    while (*d)
+        d++;
+    while ((*d++ = *src++))
+        ;
+    return dst;
+}
 long labs(long v) { return v < 0 ? -v : v; }
 
 char *getenv(const char *name)
@@ -1347,19 +1439,73 @@ int stat(const char *path, struct stat *st)
 
 time_t time(time_t *tloc)
 {
-    LibcSysInfo si;
-    if (libc_sysinfo(&si) < 0)
-        return 0;
-    time_t t = (time_t)(si.uptime / 1000ULL);
+    i64 utc = os_syscall1(SYS_get_time, 0);
+    time_t t;
+    if (utc > 0)
+    {
+        t = (time_t)utc;
+    }
+    else
+    {
+        LibcSysInfo si;
+        if (libc_sysinfo(&si) < 0)
+            return 0;
+        t = (time_t)(si.uptime / 1000ULL);
+    }
     if (tloc)
         *tloc = t;
     return t;
 }
 
+struct tm *gmtime_r(const time_t *timep, struct tm *r)
+{
+    if (!timep || !r)
+        return NULL;
+    long t = (long)*timep;
+    long days = t / 86400;
+    long rem = t % 86400;
+    if (rem < 0)
+    {
+        rem += 86400;
+        days--;
+    }
+    r->tm_hour = (int)(rem / 3600);
+    rem %= 3600;
+    r->tm_min = (int)(rem / 60);
+    r->tm_sec = (int)(rem % 60);
+    r->tm_wday = (int)((days + 4) % 7);
+    if (r->tm_wday < 0)
+        r->tm_wday += 7;
+
+    // Howard Hinnant civil-from-days algorithm
+    long z = days + 719468;
+    long era = (z >= 0 ? z : z - 146096) / 146097;
+    long doe = z - era * 146097;
+    long yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    long y = yoe + era * 400;
+    long doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    long mp = (5 * doy + 2) / 153;
+    long d = doy - (153 * mp + 2) / 5 + 1;
+    long m = mp + (mp < 10 ? 3 : -9);
+    y += (m <= 2);
+
+    r->tm_year = (int)(y - 1900);
+    r->tm_mon = (int)(m - 1);
+    r->tm_mday = (int)d;
+    r->tm_yday = (int)doy;
+    r->tm_isdst = 0;
+    return r;
+}
+
+struct tm *gmtime(const time_t *timep)
+{
+    static struct tm buf;
+    return gmtime_r(timep, &buf);
+}
+
 struct tm *localtime(const time_t *timep)
 {
-    (void)timep;
-    return NULL;
+    return gmtime(timep);
 }
 
 #ifndef DOOM_NO_FP

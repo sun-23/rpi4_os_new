@@ -81,13 +81,14 @@ genet: ready link=1 speed=1000 duplex=1
   datagram; received checksums are not verified.
 - **DNS:** UDP A-record queries with name-compression support. The DHCP DNS
   server is used; `8.8.8.8` is the fallback.
-- **TCP:** one client connection at a time. SYN, SYN/ACK, ACK, PSH/ACK data,
-  ACK on every received segment, FIN handling. There is no retransmission
-  timer; if a segment is lost the peer retransmits and the duplicate ACK
-  keeps the connection alive. This is sufficient for small HTTP GETs.
-- **HTTP:** HTTP/1.0 GET with `Connection: close`. The response body is
-  returned with the headers removed. HTTPS, chunked decoding and redirects
-  are not implemented.
+- **TCP:** the kernel's simple HTTP client uses one connection at a time, while
+  `src/kernel/net.c` also provides a user socket API with multiple TCP/UDP
+  sockets, per-socket receive queues and retransmission timers. SYN, SYN/ACK,
+  ACK, PSH/ACK data and FIN are handled.
+- **HTTP:** the kernel path is a simple HTTP/1.0 GET with `Connection: close`.
+  The response body is returned with headers removed. The user-space TLS
+  client (`src/usr/tls/http_client.c`) adds HTTPS 1.2/1.3, chunked decoding,
+  gzip/deflate and redirects for `testhttps.elf`.
 
 ## Commands
 
@@ -204,7 +205,10 @@ links.
   The peer must speak the 4-byte-length-prefixed QEMU socket framing. Do not
   add `-device bcm2838-genet`; the type is not user-creatable and the machine
   already owns it.
-- HTTP only. TLS (HTTPS) would need a TLS library and certificate store.
+- HTTP only in the kernel path. HTTPS, chunked decoding and redirects are
+  implemented by the user-space TLS client (`src/usr/tls/http_client.c`) used
+  by `testhttps.elf`; the terminal `browse` and GUI browser still use the
+  simple kernel HTTP path.
 - No IPv6, no IP fragmentation/reassembly, no TCP options negotiation, no
   retransmission timers, no multiple simultaneous TCP sockets.
 - Both front ends are static HTML text renderers: `browse` in the terminal and
@@ -228,3 +232,22 @@ links.
 | `src/usr/wl_browser.c` | windowed static-HTML browser (address bar, text layout, scrollbar) |
 | `src/usr/compositor.c` | **Web** panel button |
 | `NET.CFG` | default static network configuration, loaded by `net_autoload()` |
+
+## Full TCP/IP vs the current compact stack
+
+The current `src/kernel/net.c` is a compact polled IPv4 stack, not a full
+production stack like Circle's `lib/net` or lwIP. Recent hardening added:
+
+- parallel DNS to the configured server, gateway, 1.1.1.1 and 8.8.8.8;
+- four out-of-order TCP receive slots per socket;
+- receive-window update ACKs when the application drains data;
+- three HTTP attempts for transient DNS/connect/timeout/TLS/IO/protocol errors.
+
+It still lacks SACK, congestion control, IPv6, IP reassembly and full TCP
+recovery. Circle's stack is C++ and tied to Circle's scheduler/timers/tasks;
+Onyx uses that stack plus Mbed TLS and a ~100 MB WebKit browser (`Jet`). A
+practical full replacement for this kernel is **lwIP** (C, `NO_SYS=1`) behind
+the GENET netif, keeping the existing Mbed TLS client.
+
+Even a full TCP/IP stack does not make YouTube work: YouTube additionally
+needs WebKit/Chromium-class JS/DOM/CSS, HTTP/2, media codecs and DRM/MSE.

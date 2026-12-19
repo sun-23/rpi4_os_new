@@ -88,3 +88,22 @@ int net_configured(void);
 int net_autoload(void);
 int net_ping(const char *host, char *out, int cap);
 int net_http_get(const char *url, char *out, int cap);
+int net_dns(const char *host, u32 *ip_out);
+int net_sntp(void);
+
+#define SOCK_TCP 1
+#define SOCK_UDP 2
+#define SOCK_ERR_TIMEOUT -2
+#define SOCK_ERR_BUSY    -4
+#define SOCK_ERR_RESET   -5
+
+int sock_open(int type);
+int sock_connect(int sock, u32 ip, u16 port, u32 timeout_ms);
+int sock_send(int sock, const void *buf, u32 len, u32 timeout_ms);
+int sock_recv(int sock, void *buf, u32 len, u32 timeout_ms);
+int sock_close(int sock);
+
+// Entropy & wall-clock time
+int os_getrandom(void *buf, usize len);
+u64 os_get_time(void);
+int os_set_time(u64 unix_sec);

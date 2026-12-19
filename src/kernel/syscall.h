@@ -39,6 +39,16 @@
 #define SYS_net_http 419
 #define SYS_net_config 420
 #define SYS_net_configured 421
+#define SYS_getrandom 422
+#define SYS_get_time 423
+#define SYS_set_time 424
+#define SYS_net_dns 425
+#define SYS_net_sntp 426
+#define SYS_sock_open 427
+#define SYS_sock_connect 428
+#define SYS_sock_send 429
+#define SYS_sock_recv 430
+#define SYS_sock_close 431
 
 typedef struct
 {

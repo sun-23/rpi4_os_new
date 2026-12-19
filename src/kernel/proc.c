@@ -5,6 +5,7 @@
 #include "proc.h"
 #include "trap.h"
 #include "vm.h"
+#include "net.h"
 #include "spinlock.h"
 #include "string.h"
 #include "file.h"
@@ -391,6 +392,7 @@ void kthread_exit(int status)
             p->ofile[fd] = NULL;
         }
     }
+    net_close_pid(p->pid);
 
     acquire(&wait_lock);
     // Reparent any orphaned children to init (procs[0])

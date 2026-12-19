@@ -180,6 +180,59 @@ int net_http_get(const char *url, char *out, int cap)
     return (int)os_syscall3(SYS_net_http, (u64)url, (u64)out, (u64)cap);
 }
 
+int net_dns(const char *host, u32 *ip_out)
+{
+    return (int)os_syscall3(SYS_net_dns, (u64)host, (u64)ip_out, 0);
+}
+
+int net_sntp(void)
+{
+    return (int)os_syscall1(SYS_net_sntp, 0);
+}
+
+int sock_open(int type)
+{
+    return (int)os_syscall1(SYS_sock_open, (u64)type);
+}
+
+int sock_connect(int sock, u32 ip, u16 port, u32 timeout_ms)
+{
+    return (int)os_syscall6(SYS_sock_connect, (u64)sock, (u64)ip, (u64)port,
+                            (u64)timeout_ms, 0, 0);
+}
+
+int sock_send(int sock, const void *buf, u32 len, u32 timeout_ms)
+{
+    return (int)os_syscall6(SYS_sock_send, (u64)sock, (u64)buf, (u64)len,
+                            (u64)timeout_ms, 0, 0);
+}
+
+int sock_recv(int sock, void *buf, u32 len, u32 timeout_ms)
+{
+    return (int)os_syscall6(SYS_sock_recv, (u64)sock, (u64)buf, (u64)len,
+                            (u64)timeout_ms, 0, 0);
+}
+
+int sock_close(int sock)
+{
+    return (int)os_syscall1(SYS_sock_close, (u64)sock);
+}
+
+int os_getrandom(void *buf, usize len)
+{
+    return (int)os_syscall3(SYS_getrandom, (u64)buf, (u64)len, 0);
+}
+
+u64 os_get_time(void)
+{
+    return (u64)os_syscall1(SYS_get_time, 0);
+}
+
+int os_set_time(u64 unix_sec)
+{
+    return (int)os_syscall1(SYS_set_time, unix_sec);
+}
+
 int exec(const char *path, const char *const argv[])
 {
     return (int)os_syscall3(SYS_execve, (u64)path, (u64)argv, 0);

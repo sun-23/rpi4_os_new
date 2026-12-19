@@ -28,6 +28,7 @@ int feof(FILE *f);
 int ferror(FILE *f);
 void clearerr(FILE *f);
 int fflush(FILE *f);
+static inline void setbuf(FILE *f, char *b) { (void)f; (void)b; }
 int fileno(FILE *f);
 int remove(const char *path);
 int rename(const char *oldpath, const char *newpath);

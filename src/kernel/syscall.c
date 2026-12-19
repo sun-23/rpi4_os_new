@@ -16,6 +16,8 @@
 #include "fat32.h"
 #include "net.h"
 #include "power.h"
+#include "rng.h"
+#include "walltime.h"
 
 #define USER_MMAP_BASE 0x40000000ULL
 
@@ -827,6 +829,117 @@ static i64 sys_net_http(Trapframe *tf)
     return n;
 }
 
+static i64 sys_getrandom(Trapframe *tf)
+{
+    Proc *p = myproc();
+    u64 buf_uva = tf->regs[0];
+    usize len = (usize)tf->regs[1];
+    if (len == 0)
+        return 0;
+    if (len > 4096)
+        len = 4096;
+
+    u8 kbuf[256];
+    usize off = 0;
+    while (off < len)
+    {
+        usize chunk = len - off;
+        if (chunk > sizeof(kbuf))
+            chunk = sizeof(kbuf);
+        if (rng_bytes(kbuf, chunk) < 0)
+            return -1;
+        if (copyout_bytes(p->pagetable, buf_uva + off, kbuf, chunk) < 0)
+            return -1;
+        off += chunk;
+    }
+    return (i64)len;
+}
+
+static i64 sys_get_time(void)
+{
+    return (i64)walltime_get_utc();
+}
+
+static i64 sys_set_time(Trapframe *tf)
+{
+    u64 unix_sec = tf->regs[0];
+    walltime_set_utc(unix_sec);
+    return 0;
+}
+
+static i64 sys_net_dns(Trapframe *tf)
+{
+    Proc *p = myproc();
+    char host[128];
+    if (copyin_str(p->pagetable, host, tf->regs[0], sizeof(host)) < 0)
+        return -1;
+    u32 ip = 0;
+    int rc = net_dns_resolve(host, &ip);
+    if (rc != 0)
+        return rc;
+    if (copyout_bytes(p->pagetable, tf->regs[1], &ip, sizeof(ip)) < 0)
+        return -1;
+    return 0;
+}
+
+static i64 sys_net_sntp(void)
+{
+    return net_sntp_sync();
+}
+
+static i64 sys_sock_open(Trapframe *tf)
+{
+    return net_sock_open((int)tf->regs[0], myproc()->pid);
+}
+
+static i64 sys_sock_connect(Trapframe *tf)
+{
+    return net_sock_connect((int)tf->regs[0], (u32)tf->regs[1],
+                            (u16)tf->regs[2], (u32)tf->regs[3]);
+}
+
+static i64 sys_sock_send(Trapframe *tf)
+{
+    Proc *p = myproc();
+    int sock = (int)tf->regs[0];
+    u64 buf_uva = tf->regs[1];
+    u32 len = (u32)tf->regs[2];
+    u32 timeout_ms = (u32)tf->regs[3];
+    if (len == 0)
+        return 0;
+    if (len > 16384)
+        len = 16384;
+    static u8 tx_tmp[16384];
+    if (copyin_bytes(p->pagetable, tx_tmp, buf_uva, len) < 0)
+        return -1;
+    return net_sock_send(sock, tx_tmp, len, timeout_ms);
+}
+
+static i64 sys_sock_recv(Trapframe *tf)
+{
+    Proc *p = myproc();
+    int sock = (int)tf->regs[0];
+    u64 buf_uva = tf->regs[1];
+    u32 len = (u32)tf->regs[2];
+    u32 timeout_ms = (u32)tf->regs[3];
+    if (len == 0)
+        return 0;
+    if (len > 16384)
+        len = 16384;
+    static u8 rx_tmp[16384];
+    int n = net_sock_recv(sock, rx_tmp, len, timeout_ms);
+    if (n <= 0)
+        return n;
+    if (copyout_bytes(p->pagetable, buf_uva, rx_tmp, (usize)n) < 0)
+        return -1;
+    return n;
+}
+
+static i64 sys_sock_close(Trapframe *tf)
+{
+    return net_sock_close((int)tf->regs[0]);
+}
+
 void handle_sync_c(Trapframe *tf)
 {
     u64 esr = arch_get_esr();
@@ -969,6 +1082,36 @@ void handle_sync_c(Trapframe *tf)
             break;
         case SYS_net_http:
             ret = sys_net_http(tf);
+            break;
+        case SYS_getrandom:
+            ret = sys_getrandom(tf);
+            break;
+        case SYS_get_time:
+            ret = sys_get_time();
+            break;
+        case SYS_set_time:
+            ret = sys_set_time(tf);
+            break;
+        case SYS_net_dns:
+            ret = sys_net_dns(tf);
+            break;
+        case SYS_net_sntp:
+            ret = sys_net_sntp();
+            break;
+        case SYS_sock_open:
+            ret = sys_sock_open(tf);
+            break;
+        case SYS_sock_connect:
+            ret = sys_sock_connect(tf);
+            break;
+        case SYS_sock_send:
+            ret = sys_sock_send(tf);
+            break;
+        case SYS_sock_recv:
+            ret = sys_sock_recv(tf);
+            break;
+        case SYS_sock_close:
+            ret = sys_sock_close(tf);
             break;
         case SYS_yield:
             yield();

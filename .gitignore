@@ -11,6 +11,8 @@
 /build/kernel.img
 /build/boot
 /build/bcm2711.dtb
+/build/mbedtls
+/build/testcerts
 
 # Doom WADs are large data files; keep them out of git.
 /third_party/doomgeneric/DOOM1.WAD
@@ -20,6 +22,7 @@
 
 .pydeps
 
+/ref
 /this_is_inside_sd_card
 /hongqin_li/rpi-os
 /circle
@@ -33,3 +36,7 @@ config-pi-os.txt
 bfg-1.15.0.jar/build/sd2.img
 /build/embed/
 build/embed/sd.img
+
+
+testcerts/
+TESTCA.PEM

@@ -19,5 +19,6 @@ extern int errno;
 #define EMFILE 24
 #define ENOSPC 28
 #define ERANGE 34
+#define ENOSYS 38
 
 char *strerror(int errnum);

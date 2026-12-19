@@ -1,7 +1,10 @@
-// Simple Wayland HTTP browser: address bar + HTML text renderer.
-// HTTP/1.0 only; <style> and <script> are skipped, not executed.
+// Simple Wayland web browser: address bar + HTML text renderer.
+// HTTP/HTTPS via the user-space TLS client; <style>/<script> are skipped.
 #include "wl_client.h"
 #include "wl_font.h"
+#include "tls/http_client.h"
+#include <stdlib.h>
+#include <string.h>
 
 #define SURF_W 760
 #define SURF_H 520
@@ -32,11 +35,13 @@ static int doc_row = 0;
 static int doc_col = 0;
 static int top = 0;
 
-static char url[128] = "http://example.com/";
+static char url[128] = "https://example.com/";
 static bool editing = true;
 static bool url_selected = true;
 static bool loading = false;
 static bool scroll_drag = false;
+static u8 *test_ca = NULL;
+static usize test_ca_len = 0;
 
 static int str_len(const char *s)
 {
@@ -328,6 +333,47 @@ static void render(void)
     wl_commit(&surf, 0, 0, SURF_W, SURF_H);
 }
 
+static u8 *browser_load_ca(usize *out_len)
+{
+    *out_len = 0;
+    FILE *f = fopen("/TESTCA.PEM", "r");
+    if (!f)
+        return NULL;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0)
+    {
+        fclose(f);
+        return NULL;
+    }
+    u8 *buf = malloc((usize)sz + 1);
+    if (!buf)
+    {
+        fclose(f);
+        return NULL;
+    }
+    usize n = fread(buf, 1, (usize)sz, f);
+    fclose(f);
+    if (n != (usize)sz)
+    {
+        free(buf);
+        return NULL;
+    }
+    buf[n] = 0;
+    *out_len = n + 1;
+    return buf;
+}
+
+static void ensure_https_time(void)
+{
+    if (os_get_time() == 0)
+    {
+        if (net_sntp() != 0)
+            os_set_time(1797484800ULL);
+    }
+}
+
 static void load_url(void)
 {
     if (!url[0])
@@ -339,20 +385,48 @@ static void load_url(void)
     render();
 
     net_autoload();
-    int n = net_http_get(url, page, PAGE_MAX - 1);
-    if (n < 0)
+    if (net_configured() <= 0)
+        net_dhcp();
+    ensure_https_time();
+
+    HttpOptions opt;
+    memset(&opt, 0, sizeof(opt));
+    opt.timeout_ms = 20000;
+    opt.max_body_bytes = PAGE_MAX - 1;
+    opt.ca_pem = test_ca;
+    opt.ca_pem_len = test_ca_len;
+    opt.skip_sntp = true;
+
+    HttpResponse resp;
+    memset(&resp, 0, sizeof(resp));
+    int rc = http_get(url, &resp, &opt);
+
+    if (rc != HTTP_OK)
     {
         doc_clear();
         doc_puts("Error ");
-        doc_putint(n);
+        doc_putint(rc);
+        if (resp.status_code)
+        {
+            doc_puts(" (status ");
+            doc_putint(resp.status_code);
+            doc_puts(")");
+        }
         doc_newline();
-        doc_puts("HTTP/1.0 text browser only; HTTPS/JavaScript are not supported.");
+        doc_puts("HTTP/HTTPS text browser; JavaScript/CSS layout are not supported.");
     }
     else
     {
+        usize n = resp.body_len;
+        if (n > PAGE_MAX - 1)
+            n = PAGE_MAX - 1;
+        if (resp.body && n)
+            memcpy(page, resp.body, n);
         page[n] = 0;
-        parse_doc(page, n);
+        parse_doc(page, (int)n);
     }
+
+    http_response_free(&resp);
     loading = false;
     top = 0;
     scroll_clamp();
@@ -388,6 +462,7 @@ void _start(void)
     if (!wl_create_surface(&surf, 1, SURF_W, SURF_H, "Web Browser"))
         exit(1);
 
+    test_ca = browser_load_ca(&test_ca_len);
     load_url();
 
     while (1)
