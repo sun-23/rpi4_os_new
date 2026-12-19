@@ -8,7 +8,7 @@ ok wl_explorer + wl_notes: see docs/apps.md
 ok combine ulib/libc into one libc + os_lib: see docs/libc.md
 ok fix :cat ignored the shell cwd for relative paths (it forced "/NAME")
 ok HTTPS/TLS verified + browser/browse HTTPS: see docs/https_test.md
-ok net hardening: DNS fallback, TCP OOO, HTTP retries (not full lwIP/Circle stack)
+ok full lwIP 2.2.0 stack replacement: docs/network.md
 note: YouTube needs HTTPS+TLS+JS+media/DRM; use Pi OS/Chromium for that
 
 next todo

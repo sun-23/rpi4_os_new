@@ -32,6 +32,7 @@ OBJDUMP := $(CROSS)objdump
 
 # Directory layout
 SRC_DIR    := src
+LWIP_DIR   := third_party/lwip/src
 KERN_DIR   := $(SRC_DIR)/kernel
 USR_DIR    := $(SRC_DIR)/usr
 BUILD_DIR  := build
@@ -40,7 +41,8 @@ LDSCRIPT   := $(SRC_DIR)/linker.ld
 # Kernel flags (Cortex-A72 freestanding EL1)
 CFLAGS := -Wall -Wextra -O2 -ffreestanding -nostdlib -nostartfiles \
           -mcpu=cortex-a72 -mgeneral-regs-only -mstrict-align \
-          -fno-pic -fno-pie -fno-stack-protector -I$(KERN_DIR) -g
+          -fno-pic -fno-pie -fno-stack-protector -I$(KERN_DIR) \
+          -I$(KERN_DIR)/lwip_port -I$(LWIP_DIR)/include -g
 
 ASFLAGS := -mcpu=cortex-a72 -I$(KERN_DIR) -g
 LDFLAGS := -nostdlib -T $(LDSCRIPT)
@@ -53,9 +55,12 @@ USR_LDFLAGS := -nostdlib -T $(USR_DIR)/user.ld
 
 # Auto-discover all kernel .S and .c files inside src/kernel/
 KERN_ASM := $(wildcard $(KERN_DIR)/*.S)
-KERN_C   := $(wildcard $(KERN_DIR)/*.c)
+KERN_C   := $(filter-out $(KERN_DIR)/net.c,$(wildcard $(KERN_DIR)/*.c))
 KERN_OBJS := $(patsubst $(KERN_DIR)/%.S,$(BUILD_DIR)/kernel/%.o,$(KERN_ASM)) \
              $(patsubst $(KERN_DIR)/%.c,$(BUILD_DIR)/kernel/%.o,$(KERN_C))
+LWIP_SRCS := $(wildcard $(LWIP_DIR)/core/*.c) $(wildcard $(LWIP_DIR)/core/ipv4/*.c) $(LWIP_DIR)/netif/ethernet.c
+LWIP_OBJS := $(patsubst $(LWIP_DIR)/%.c,$(BUILD_DIR)/lwip/%.o,$(LWIP_SRCS))
+KERN_OBJS += $(LWIP_OBJS)
 
 # User-space ELF binaries (one binary per .c file in src/usr/, excluding shared libs)
 USR_SRCS := $(wildcard $(USR_DIR)/*.c)
@@ -134,8 +139,12 @@ $(BUILD_DIR)/kernel/%.o: $(KERN_DIR)/%.S
 # header change (e.g. a struct layout in proc.h/file.h) must rebuild them all.
 # Without this dependency an incremental build mixes old and new Proc layouts
 # and crashes in kexec().
-KERN_HDRS := $(wildcard $(KERN_DIR)/*.h)
+KERN_HDRS := $(wildcard $(KERN_DIR)/*.h) $(wildcard $(KERN_DIR)/lwip_port/*.h) $(wildcard $(KERN_DIR)/lwip_port/arch/*.h)
 $(BUILD_DIR)/kernel/%.o: $(KERN_DIR)/%.c $(KERN_HDRS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/lwip/%.o: $(LWIP_DIR)/%.c $(KERN_HDRS)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -307,7 +316,8 @@ EMBED_FILES += $(DOOM_WAD)
 endif
 
 EMBED_OBJS := $(patsubst $(KERN_DIR)/%.S,$(EMBED_BUILD)/kernel/%.o,$(KERN_ASM)) \
-              $(patsubst $(KERN_DIR)/%.c,$(EMBED_BUILD)/kernel/%.o,$(KERN_C))
+              $(patsubst $(KERN_DIR)/%.c,$(EMBED_BUILD)/kernel/%.o,$(KERN_C)) \
+              $(LWIP_OBJS)
 EMBED_PAYLOAD_IMG := $(EMBED_BUILD)/payload.img
 EMBED_PAYLOAD_S := $(EMBED_BUILD)/payload.S
 EMBED_PAYLOAD_O := $(EMBED_BUILD)/payload.o

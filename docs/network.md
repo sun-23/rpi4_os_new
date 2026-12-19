@@ -1,19 +1,103 @@
 # Ethernet, the OSI Model, and the Static Web Browser
 
-Status: **Implemented and verified.** The driver and full stack were tested
-under QEMU `raspi4b` with the `bcm2838-genet` device and a Python socket peer
-(DHCP, ICMP, TCP and HTTP), and the same driver runs on physical Pi 4B
+Status: **Full lwIP 2.2.0 stack integrated and verified.** The GENET driver
+and stack were tested under QEMU `raspi4b` with `bcm2838-genet` and a Python
+socket peer (ARP, TCP, HTTP), and the same driver runs on physical Pi 4B
 hardware. This document maps the OSI layers to the code, describes the
-BCM2711 GENET/BCM54213PE driver (`src/kernel/genet.c`), the IPv4/TCP/HTTP
-stack (`src/kernel/net.c`), and the shell and Wayland front ends. For the
+BCM2711 GENET/BCM54213PE driver (`src/kernel/genet.c`), the lwIP adapter
+(`src/kernel/net_lwip.c`), and the shell and Wayland front ends. For the
 windowed browser see **`docs/browser.md`**; for terminal scrolling and resize
 see **`docs/terminal.md`**.
+
+## Full TCP/IP stack: lwIP
+
+The original compact `src/kernel/net.c` is no longer compiled (kept as
+reference only). The kernel now uses **lwIP 2.2.0** (`third_party/lwip/src`)
+in `NO_SYS=1` polled raw-API mode, with `src/kernel/net_lwip.c` providing:
+
+- a GENET `netif` (`linkoutput` → `genet_send`, input → `ethernet_input`);
+- ARP, IPv4, ICMP, UDP, TCP (reassembly, out-of-order queues, retransmission,
+  window management), DHCP, DNS and raw sockets from lwIP;
+- the existing kernel socket/DNS/SNTP/syscall API so Mbed TLS and the
+  user-space `testhttps`/browser work unchanged;
+- `sys_now()`/`sys_check_timeouts()` driven from the polled GENET loop.
+
+Configuration: `src/kernel/lwip_port/lwipopts.h` and
+`src/kernel/lwip_port/arch/cc.h`; `MAKE` builds `build/lwip/...o` and links
+it into the kernel.
+
+Circle's `lib/net` is the same class of stack but C++ and tied to Circle's
+scheduler/timers/tasks; Onyx uses it with Mbed TLS and a ~100 MB WebKit
+browser. lwIP is the C equivalent used here. Even a full TCP/IP stack does
+not make YouTube work: YouTube additionally needs WebKit/Chromium-class
+JS/DOM/CSS, HTTP/2, media codecs and DRM/MSE.
+
+## QEMU test procedure (lwIP socket peer)
+
+The custom QEMU build has no `-netdev user` slirp backend and no live
+internet. The lwIP stack is therefore tested with a synthetic Ethernet/Host
+peer over QEMU's `-nic socket` transport. This verifies the GENET netif, ARP,
+TCP handshake/data/FIN, the socket adapter and the kernel HTTP path; it does
+**not** verify DHCP, DNS, ICMP ping, SNTP or Mbed TLS/HTTPS.
+
+`tools/qemu_net_peer.py` listens on `127.0.0.1:12345`, launches QEMU with:
+
+```sh
+qemu-system-aarch64 -M raspi4b -cpu cortex-a72 -m 2G -smp 4 \
+  -kernel build/kernel.img -dtb bcm2711-rpi-4-b.dtb \
+  -drive file=/tmp/sd2.img,if=sd,format=raw \
+  -nic socket,connect=127.0.0.1:12345 -display none -serial stdio
+```
+
+and speaks QEMU's socket framing (4-byte big-endian length followed by one
+Ethernet frame). The peer answers ARP for `10.0.2.2` and implements TCP port
+80 with a small HTTP/1.0 response.
+
+The test requires a **temporary** hook at the top of `src/usr/init.c`
+(removed from the repository after testing):
+
+```c
+{
+    int nr = net_config(0x0A00020F, 0xFFFFFF00, 0x0A000202, 0x0A000203);
+    char nb[256];
+    nb[0] = 0;
+    int hr = net_http_get("http://10.0.2.2/", nb, sizeof(nb));
+    printf("init: net_config=%d net_http=%d body=%s\n", nr, hr, nb);
+}
+```
+
+`0x0A00020F` is `10.0.2.15/24`, gateway `10.0.2.2`, DNS `10.0.2.3`. Then:
+
+```sh
+make -j4 image
+cp build/sd2.img /tmp/sd2.img     # the peer script uses this path
+python3 tools/qemu_net_peer.py
+```
+
+Expected peer/serial output:
+
+```text
+PEER: frame type 0x0806 len 60     # ARP
+PEER: frame type 0x0800 len 60
+PEER: tcp SYN
+PEER: tcp data 53                  # HTTP GET
+...
+init: net_config=0 net_http=94 body=<html><body><h1>xv6-rpi4 QEMU GENET test</h1><p>Hello from the Python peer.</p></body></html>
+```
+
+The peer exits when it sees the `init: net_config=` line and kills QEMU.
+Remove the temporary hook and rebuild the image before flashing.
+
+HTTPS/Mbed TLS, DNS, DHCP and SNTP must be tested on the physical Pi (or with
+a real LAN test server as described in `docs/https_test.md`); the QEMU peer
+does not implement a DNS server or TLS. The earlier `testhttps` local-suite
+passes were on the old compact stack and should be repeated on the lwIP image.
 
 ## OSI model mapping
 
 | OSI layer | What this OS implements | Main code |
 |-----------|-------------------------|-----------|
-| 7 Application | `ping`, DHCP, DNS, HTTP GET, terminal `browse`, Web panel browser | `src/usr/sh.c`, `src/usr/wl_browser.c`, `src/kernel/net.c` |
+| 7 Application | `ping`, DHCP, DNS, HTTP GET, terminal `browse`, Web panel browser | `src/usr/sh.c`, `src/usr/wl_browser.c`, `src/kernel/net_lwip.c` |
 | 6 Presentation | HTML tag/entity stripping, script/style skipping, text wrapping | `browser_render()` in `sh.c`, `parse_doc()` in `wl_browser.c` |
 | 5 Session | One TCP connection at a time | `tcp_connect()` / `tcp_input()` |
 | 4 Transport | UDP, TCP client (SYN/ACK/FIN, sequence numbers) | `udp_send()`, `tcp_*` |
@@ -82,7 +166,7 @@ genet: ready link=1 speed=1000 duplex=1
 - **DNS:** UDP A-record queries with name-compression support. The DHCP DNS
   server is used; `8.8.8.8` is the fallback.
 - **TCP:** the kernel's simple HTTP client uses one connection at a time, while
-  `src/kernel/net.c` also provides a user socket API with multiple TCP/UDP
+  `src/kernel/net_lwip.c` (lwIP) also provides a user socket API with TCP/UDP
   sockets, per-socket receive queues and retransmission timers. SYN, SYN/ACK,
   ACK, PSH/ACK data and FIN are handled.
 - **HTTP:** the kernel path is a simple HTTP/1.0 GET with `Connection: close`.
@@ -224,7 +308,9 @@ links.
 | File | Role |
 |------|------|
 | `src/kernel/genet.c` / `genet.h` | GENET/PHY driver, DMA rings, MAC, link |
-| `src/kernel/net.c` / `net.h` | ARP/IPv4/ICMP/UDP/DHCP/DNS/TCP/HTTP |
+| `src/kernel/net_lwip.c` / `net.h` | lwIP adapter: ARP/IPv4/ICMP/UDP/DHCP/DNS/TCP/HTTP, sockets |
+| `third_party/lwip/src` | lwIP 2.2.0 TCP/IP stack (NO_SYS raw API) |
+| `src/kernel/lwip_port` | lwipopts.h + arch/cc.h |
 | `src/kernel/mbox.c` | `mbox_get_mac()` firmware MAC request |
 | `src/kernel/syscall.c` | `SYS_net_info` (416), `SYS_net_dhcp` (417), `SYS_net_ping` (418), `SYS_net_http` (419), `SYS_net_config` (420), `SYS_net_configured` (421) |
 | `src/usr/os_lib.c` / `os_lib.h` | `net_info()`, `net_dhcp()`, `net_config()`, `net_autoload()`, `net_ping()`, `net_http_get()` |
@@ -233,21 +319,3 @@ links.
 | `src/usr/compositor.c` | **Web** panel button |
 | `NET.CFG` | default static network configuration, loaded by `net_autoload()` |
 
-## Full TCP/IP vs the current compact stack
-
-The current `src/kernel/net.c` is a compact polled IPv4 stack, not a full
-production stack like Circle's `lib/net` or lwIP. Recent hardening added:
-
-- parallel DNS to the configured server, gateway, 1.1.1.1 and 8.8.8.8;
-- four out-of-order TCP receive slots per socket;
-- receive-window update ACKs when the application drains data;
-- three HTTP attempts for transient DNS/connect/timeout/TLS/IO/protocol errors.
-
-It still lacks SACK, congestion control, IPv6, IP reassembly and full TCP
-recovery. Circle's stack is C++ and tied to Circle's scheduler/timers/tasks;
-Onyx uses that stack plus Mbed TLS and a ~100 MB WebKit browser (`Jet`). A
-practical full replacement for this kernel is **lwIP** (C, `NO_SYS=1`) behind
-the GENET netif, keeping the existing Mbed TLS client.
-
-Even a full TCP/IP stack does not make YouTube work: YouTube additionally
-needs WebKit/Chromium-class JS/DOM/CSS, HTTP/2, media codecs and DRM/MSE.
